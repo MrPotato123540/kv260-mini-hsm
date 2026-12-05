@@ -1,0 +1,9 @@
+/*
+ * Optional: static PetaLinux flow (not needed when loading with xmutil).
+ * Add to project-spec/meta-user/recipes-bsp/device-tree/files/system-user.dtsi.
+ * Check the node label in components/plnx_workspace/device-tree/device-tree/pl.dtsi.
+ * Also append to the existing kernel bootargs: uio_pdrv_genirq.of_id=generic-uio
+ */
+&hsm_top_0 {
+    compatible = "generic-uio";
+};

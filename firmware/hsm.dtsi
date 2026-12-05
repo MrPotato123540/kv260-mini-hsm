@@ -1,0 +1,31 @@
+/*
+ * Device tree overlay for the Mini HSM on the KV260.
+ * The address in reg must match the Vivado Address Editor.
+ */
+/dts-v1/;
+/plugin/;
+
+&fpga_full {
+    firmware-name = "hsm.bit.bin";
+    resets = <&zynqmp_reset 116>;
+};
+
+&amba {
+    #address-cells = <2>;
+    #size-cells = <2>;
+
+    clocking0: clocking0 {
+        compatible = "xlnx,fclk";
+        #clock-cells = <0>;
+        clocks = <&zynqmp_clk 71>;              /* PL0_REF */
+        assigned-clocks = <&zynqmp_clk 71>;
+        assigned-clock-rates = <99999001>;      /* ~100 MHz */
+        clock-output-names = "fabric_clk";
+    };
+
+    hsm: hsm@a0000000 {
+        compatible = "generic-uio";
+        reg = <0x0 0xa0000000 0x0 0x1000>;
+        clocks = <&zynqmp_clk 71>;
+    };
+};

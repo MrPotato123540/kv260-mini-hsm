@@ -1,0 +1,29 @@
+# Simulation
+build/
+*.vcd
+
+# Software
+sw/hsm_test
+*.o
+
+# Firmware package and bitstreams
+firmware/out/
+firmware/*.bin
+
+# Vivado / PetaLinux working directories
+*.xpr
+*.cache/
+*.hw/
+*.runs/
+*.sim/
+*.gen/
+*.srcs/
+*.ip_user_files/
+.Xil/
+*.jou
+*.log
+*.str
+*.xsa
+
+# Python
+__pycache__/
