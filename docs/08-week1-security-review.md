@@ -73,9 +73,10 @@ Details and the code for each fix are in [4. `hsm_top.v`](04-hsm-top.md) (findin
 
 Finding 1 is the most important one, even though it had no practical consequence in week 1.
 READY is the most privileged state today, so landing in an unspecified state gained an attacker
-nothing extra. In week 2 a LOCKED state will guard the device, and with the old decoding a single
+nothing extra. Since week 2 a LOCKED state guards the device, and with the old decoding a single
 bit flip out of LOCKED, or a soft reset, would have skipped the lock: the lecture's backdoor,
-reproduced exactly.
+reproduced exactly. The week 2 lock was built on top of the fixed decoding for that reason
+([9. Week 2: IP protection](09-week2-ip-protection.md)).
 
 ## 8.4 Open items
 

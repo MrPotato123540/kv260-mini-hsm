@@ -145,6 +145,24 @@ int hsm_decrypt(hsm_t *h, unsigned slot, const uint8_t in[16], uint8_t out[16])
 int  hsm_zeroize(hsm_t *h)    { return run_cmd(h, HSM_CMD_ZEROIZE); }
 void hsm_soft_reset(hsm_t *h) { wr(h, HSM_REG_CTRL, 0x1); }
 
+int hsm_chip_id(hsm_t *h, uint8_t id[12])
+{
+    if (!(rd(h, HSM_REG_METER) & 1)) return HSM_ERR_LOCKED;
+    for (int i = 0; i < 3; i++) {
+        uint32_t w = rd(h, HSM_REG_CHIP_ID0 + 4*i);
+        id[4*i] = w >> 24; id[4*i+1] = w >> 16; id[4*i+2] = w >> 8; id[4*i+3] = w;
+    }
+    return 0;
+}
+
+int hsm_unlock(hsm_t *h, const uint8_t code[16])
+{
+    put_block(h, code);
+    int rc = run_cmd(h, HSM_CMD_UNLOCK);
+    if (rc != HSM_ERR_BUSY) hsm_soft_reset(h);   /* clears flags; LOCKED stays LOCKED */
+    return rc;
+}
+
 const char *hsm_strerror(int code)
 {
     switch (code) {
@@ -155,6 +173,8 @@ const char *hsm_strerror(int code)
     case HSM_ERR_ZEROIZED:   return "HSM zeroized; hardware reset required";
     case HSM_ERR_NOT_IMPL:   return "command not implemented yet";
     case HSM_ERR_FAULT:      return "fault detected (illegal state or stuck core); HSM zeroized";
+    case HSM_ERR_LOCKED:     return "HSM locked; send UNLOCK with this chip's code first";
+    case HSM_ERR_BAD_CODE:   return "wrong unlock code (3 failures zeroize the HSM)";
     case HSM_E_IO:           return "open/mmap failed";
     case HSM_E_TIMEOUT:      return "timeout waiting for DONE";
     case HSM_E_IN_USE:       return "HSM already in use by another process";

@@ -27,3 +27,7 @@ firmware/*.bin
 
 # Python
 __pycache__/
+
+# Week 2: designer secrets never go into the repository
+keys/
+*.secret

@@ -2,11 +2,18 @@
 // Random (pt, ct) pairs are written to vectors.txt and checked by tools/check_vectors.py.
 // Tests T11 and later inject faults by writing internal registers directly (simulation only).
 // Run with -Ptb_hsm_top.LAB=0 to test the production build.
+// UNLOCK_CODE comes from tools/ip_protect.py (see Makefile), so the Python designer
+// tool and the hardware check each other.
 `timescale 1ns / 1ps
 
 module tb_hsm_top;
     parameter  LAB      = 1;
     localparam N_RANDOM = 2000;
+    localparam [95:0] DNA = 96'h0123_4567_89AB_CDEF_1357_9BDF;
+`ifndef UNLOCK_CODE
+    `define UNLOCK_CODE 128'h0
+`endif
+    localparam [127:0] GOOD_CODE = `UNLOCK_CODE;
 
     reg clk = 0, rst_n = 0;
     always #5 clk = ~clk;   // 100 MHz
@@ -18,7 +25,7 @@ module tb_hsm_top;
     wire [31:0] rdata;  wire [1:0] rresp; wire rvalid; reg rready;
     wire        trig;
 
-    hsm_top #(.LAB_BUILD(LAB)) dut (
+    hsm_top #(.LAB_BUILD(LAB), .SIM_DNA(DNA)) dut (
         .s_axi_aclk(clk), .s_axi_aresetn(rst_n),
         .s_axi_awaddr(awaddr), .s_axi_awvalid(awvalid), .s_axi_awready(awready),
         .s_axi_wdata(wdata), .s_axi_wstrb(wstrb), .s_axi_wvalid(wvalid), .s_axi_wready(wready),
@@ -109,9 +116,26 @@ module tb_hsm_top;
         end
     endtask
 
-    task hw_reset;
+    // Reset leaves the device LOCKED; wait until the chip ID has been read
+    task hw_reset_locked;
         begin
-            rst_n = 0; repeat (3) @(posedge clk); rst_n = 1; repeat (2) @(posedge clk);
+            rst_n = 0; repeat (3) @(posedge clk); rst_n = 1; repeat (100) @(posedge clk);
+        end
+    endtask
+
+    // Send UNLOCK with a code, wait for the result
+    task unlock(input [127:0] code, output [31:0] st, output [31:0] ec);
+        begin
+            write_din(code); axi_write(12'h004, 32'h10);
+            wait_done(st); axi_read(12'h00C, ec);
+        end
+    endtask
+
+    // Reset + unlock + soft reset: READY with clean flags, as after week 1 reset
+    task hw_reset;
+        reg [31:0] s, e;
+        begin
+            hw_reset_locked; unlock(GOOD_CODE, s, e); axi_write(12'h040, 32'h1);
         end
     endtask
 
@@ -145,9 +169,9 @@ module tb_hsm_top;
     initial begin
         awvalid = 0; wvalid = 0; bready = 0; arvalid = 0; rready = 0;
         awaddr = 0; wdata = 0; wstrb = 0; araddr = 0;
-        bad_states[0] = 4'd0; bad_states[1] = 4'd1; bad_states[2] = 4'd7; bad_states[3] = 4'd15;
-        repeat (5) @(posedge clk); rst_n = 1; repeat (2) @(posedge clk);
+        bad_states[0] = 4'd0; bad_states[1] = 4'd6; bad_states[2] = 4'd7; bad_states[3] = 4'd15;
         $display("Build: LAB_BUILD = %0d", LAB);
+        hw_reset;
 
         $display("T1 ID register");
         axi_read(12'h000, r32); check(r32 == 32'h48534D01, "ID == 0x48534D01");
@@ -155,7 +179,7 @@ module tb_hsm_top;
         $display("T2 GET_INFO");
         run_cmd(8'h01, 128'h0, out, st, ec);
         check(out[127:96] == 32'h48534D01 && out[63:32] == 32'h1 && !st[2], "GET_INFO: ID and slot mask (slot 0 only)");
-        check(out[95:64] == (LAB ? 32'h80000003 : 32'h00000003), "GET_INFO: feature bits match the build");
+        check(out[95:64] == (LAB ? 32'h80000007 : 32'h00000007), "GET_INFO: feature bits match the build");
 
         $display("T3 FIPS-197 C.1 encrypt");
         trig_cycles = 0;
@@ -226,7 +250,7 @@ module tb_hsm_top;
         check(dut.u_aes.rk == 128'h0 && dut.u_aes.state == 128'h0, "AES core internal registers cleared");
 
         // ---------- Week 1 review: unspecified states and inputs ----------
-        $display("T11 unspecified hsm_state values (0, 1, 7, 15) force a fault zeroize");
+        $display("T11 unspecified hsm_state values (0, 6, 7, 15) force a fault zeroize");
         for (i = 0; i < 4; i = i + 1) begin
             hw_reset;
             @(negedge clk); dut.hsm_state = bad_states[i];
@@ -288,6 +312,60 @@ module tb_hsm_top;
         check(dut.din[127:96] == 32'h000000DD, "byte strobe updates only the selected byte");
         axi_read(12'h004, r32); axi_read(12'h040, st);
         check(r32 == 32'h0 && st == 32'h0, "CMD and CTRL read as 0");
+
+        // ---------- Week 2: metering lock and watermark ----------
+        $display("T20 reset enters LOCKED");
+        hw_reset_locked;
+        axi_read(12'h008, st); check(st[7:4] == 4'd1, "state after reset = LOCKED");
+        run_cmd(8'h02, PT, out, st, ec); check(st[2] && ec == 8'h07 && out == 0, "ENCRYPT while locked -> ERR_LOCKED, no output");
+        run_cmd(8'h01, 128'h0, out, st, ec); check(!st[2] && out[127:96] == 32'h48534D01, "GET_INFO allowed while locked");
+        axi_write(12'h040, 32'h1); axi_read(12'h008, st); check(st[7:4] == 4'd1, "soft reset does not leave LOCKED");
+        axi_read(12'h090, r32); out[95:64] = r32; axi_read(12'h094, r32); out[63:32] = r32; axi_read(12'h098, r32); out[31:0] = r32;
+        axi_read(12'h09C, st);
+        check(out[95:0] == DNA && st[0], "CHIP_ID shows the device DNA and is marked valid");
+
+        $display("T21 wrong unlock code");
+        unlock(GOOD_CODE ^ 128'h1, st, ec); read_dout(out);
+        check(st[2] && ec == 8'h08 && st[7:4] == 4'd1, "-> ERR_BAD_CODE, still LOCKED");
+        check(out == 128'h0 && dut.din == 128'h0, "expected code never appears in DOUT, DIN wiped");
+        axi_read(12'h09C, st); check(st[2:1] == 2'd1, "failed attempt counted");
+
+        $display("T22 correct code unlocks");
+        unlock(GOOD_CODE, st, ec);
+        check(!st[2] && st[7:4] == 4'd2, "-> READY");
+        axi_read(12'h09C, st); check(st[2:1] == 2'd0, "failure counter cleared");
+        run_cmd(8'h02, PT, out, st, ec); check(out == CT && !st[2], "ENCRYPT works after unlock");
+        unlock(128'h0, st, ec); check(!st[2] && st[7:4] == 4'd2, "UNLOCK when already READY is a harmless no-op");
+
+        $display("T23 three wrong codes zeroize");
+        hw_reset_locked;
+        for (i = 0; i < 3; i = i + 1) unlock(128'hBAD, st, ec);
+        axi_read(12'h008, st); check(st[7:4] == 4'd4 && dut.key_valid == 8'h0, "third failure -> ZEROIZED, key slots invalid");
+        unlock(GOOD_CODE, st, ec); check(st[2] && ec == 8'h04 && st[7:4] == 4'd4, "correct code afterwards -> ERR_ZEROIZED");
+
+        $display("T24 soft reset during the unlock check returns to LOCKED");
+        hw_reset_locked; write_din(GOOD_CODE); axi_write(12'h004, 32'h10);
+        axi_write(12'h040, 32'h1); repeat (30) @(posedge clk);
+        axi_read(12'h008, st); check(st[7:4] == 4'd1, "aborted check -> LOCKED, not READY");
+
+        $display("T25 UNLOCK before the chip ID is read is refused");
+        rst_n = 0; repeat (3) @(posedge clk); rst_n = 1;
+        write_din(GOOD_CODE); axi_write(12'h004, 32'h10); wait_done(st); axi_read(12'h00C, ec);
+        check(st[2] && ec == 8'h07 && st[7:4] == 4'd1, "-> ERR_LOCKED, no attempt used");
+        axi_read(12'h09C, st); check(st[2:1] == 2'd0, "failure counter untouched");
+
+        $display("T26 watermark region dump (checked by tools/ip_protect.py verify)");
+        f = $fopen("wm_dump.txt", "w");
+        begin : wm
+            integer nz; nz = 0;
+            for (i = 12'h400; i < 12'h800; i = i + 4) begin
+                axi_read(i[11:0], r32); $fdisplay(f, "%03h %08h", i[11:0], r32);
+                if (r32 != 0) nz = nz + 1;
+            end
+            check(nz == 32, "exactly 32 marked words in 0x400-0x7FC");
+        end
+        $fclose(f);
+        axi_read(12'h3FC, r32); axi_read(12'h800, st); check(r32 == 0 && st == 0, "outside the region holes still read 0");
 
         $display("");
         if (errors == 0) $display("RESULT: ALL TESTS PASSED");

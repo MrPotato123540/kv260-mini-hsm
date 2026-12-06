@@ -1,8 +1,11 @@
 /*
  * On-board test for the Mini HSM.
  *
- * usage: hsm_test [-d /dev/uio0 | -m 0xA0000000] [-n 10000] [-z]
+ * usage: hsm_test [-d /dev/uio0 | -m 0xA0000000] [-i | -w | -u CODE] [-n 10000] [-z]
  *   -d  UIO device (default /dev/uio0)
+ *   -i  print the chip ID (send it to the designer) and exit
+ *   -w  print the watermark region as "ADDR VALUE" lines and exit
+ *   -u  unlock with this 32-hex-digit code (from tools/ip_protect.py unlock), then test
  *   -m  use /dev/mem at this physical address instead of UIO
  *   -n  number of random round-trip blocks
  *   -z  also run the zeroize test (destructive: reload the bitstream afterwards)
@@ -42,6 +45,17 @@ static int raw_cmd(hsm_t *h, uint32_t value)
     return HSM_E_TIMEOUT;
 }
 
+static int parse_hex16(const char *s, uint8_t out[16])
+{
+    if (strlen(s) != 32) return -1;
+    for (int i = 0; i < 16; i++) {
+        unsigned v;
+        if (sscanf(s + 2*i, "%2x", &v) != 1) return -1;
+        out[i] = (uint8_t)v;
+    }
+    return 0;
+}
+
 static double now_s(void)
 {
     struct timespec t;
@@ -54,16 +68,20 @@ int main(int argc, char **argv)
     const char *dev = "/dev/uio0";
     unsigned long phys = 0;
     long n = 10000;
-    int do_zeroize = 0, opt;
+    int do_zeroize = 0, show_id = 0, dump_wm = 0, opt;
+    const char *code_hex = NULL;
 
-    while ((opt = getopt(argc, argv, "d:m:n:z")) != -1) {
+    while ((opt = getopt(argc, argv, "d:m:n:ziwu:")) != -1) {
         switch (opt) {
         case 'd': dev = optarg; break;
         case 'm': phys = strtoul(optarg, NULL, 0); break;
         case 'n': n = strtol(optarg, NULL, 0); break;
         case 'z': do_zeroize = 1; break;
+        case 'i': show_id = 1; break;
+        case 'w': dump_wm = 1; break;
+        case 'u': code_hex = optarg; break;
         default:
-            fprintf(stderr, "usage: %s [-d /dev/uioN | -m phys_addr] [-n blocks] [-z]\n", argv[0]);
+            fprintf(stderr, "usage: %s [-d /dev/uioN | -m phys_addr] [-i | -w | -u code] [-n blocks] [-z]\n", argv[0]);
             return 2;
         }
     }
@@ -85,10 +103,48 @@ int main(int argc, char **argv)
     check(id == 0x48534D01, "ID == 0x48534D01 (otherwise: wrong device or bitstream not loaded)");
     if (id != 0x48534D01) { hsm_close(&h); return 1; }
 
+    if (dump_wm) {                       /* feed this to: ip_protect.py verify FILE */
+        for (uint32_t a = HSM_WM_BASE; a < HSM_WM_END; a += 4)
+            printf("%03x %08x\n", a, h.regs[a / 4]);
+        hsm_close(&h);
+        return 0;
+    }
+
+    uint8_t chip[12];
+    if (show_id) {
+        rc = hsm_chip_id(&h, chip);
+        if (rc == 0) {
+            for (int i = 0; i < 12; i++) printf("%02x", chip[i]);
+            printf("\n");
+        } else fprintf(stderr, "%s\n", hsm_strerror(rc));
+        hsm_close(&h);
+        return rc ? 1 : 0;
+    }
+
     if (HSM_ST_STATE(hsm_status(&h)) == HSM_S_ZEROIZED) {
         printf("HSM is zeroized; reload the bitstream first.\n");
         hsm_close(&h);
         return 1;
+    }
+
+    if (HSM_ST_STATE(hsm_status(&h)) == HSM_S_LOCKED) {
+        uint8_t code[16], wrong[16];
+        if (!code_hex || parse_hex16(code_hex, code)) {
+            printf("HSM is LOCKED. Get the chip ID with -i, compute the code with\n"
+                   "  python3 tools/ip_protect.py unlock <chip ID>\n"
+                   "and run again with -u <code>.\n");
+            hsm_close(&h);
+            return 1;
+        }
+        printf("T0 metering unlock\n");
+        memcpy(wrong, code, 16); wrong[15] ^= 1;
+        rc = hsm_unlock(&h, wrong);
+        check(rc == HSM_ERR_BAD_CODE && HSM_ST_STATE(hsm_status(&h)) == HSM_S_LOCKED,
+              "wrong code -> ERR_BAD_CODE, still LOCKED (one attempt used)");
+        rc = hsm_unlock(&h, code);
+        check(rc == 0 && HSM_ST_STATE(hsm_status(&h)) == HSM_S_READY, "correct code -> READY");
+        check(((h.regs[HSM_REG_METER / 4] >> 1) & 3) == 0, "failure counter cleared");
+        if (rc) { hsm_close(&h); return 1; }
     }
 
     printf("T2 GET_INFO\n");

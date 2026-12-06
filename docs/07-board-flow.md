@@ -68,9 +68,11 @@ tree overlay** is a fragment that is added to it while the system is running.
 
 1. **Create the project.** New RTL project; on the board selection page choose the KV260 board
    (the same board file you use for other KV260 projects). Add `hw/rtl/hsm_top.v`,
-   `hw/rtl/aes_core.v` and `hw/rtl/aes_sbox_funcs.vh`. In the source properties, set the file
-   type of `aes_sbox_funcs.vh` to **Verilog Header**; otherwise Vivado tries to compile it as a
-   module on its own and fails.
+   `hw/rtl/aes_core.v`, `hw/rtl/device_dna.v`, `hw/rtl/aes_sbox_funcs.vh` and
+   `hw/rtl/hsm_ip.vh`. In the source properties, set the file type of both `.vh` files to
+   **Verilog Header**; otherwise Vivado tries to compile them as modules on their own and fails.
+   For a real (non-demo) build, regenerate `hsm_ip.vh` with your own secret first
+   ([9.7](09-week2-ip-protection.md#97-the-designer-tool-ip_protectpy)).
 
 2. **Block design.** *Create Block Design*, add the **Zynq UltraScale+ MPSoC** IP and run
    **Run Block Automation**. With a board file selected, this applies the KV260's processor
@@ -292,14 +294,45 @@ sudo xmutil loadapp hsm
 chmod +x ~/hsm_test
 #   +x : mark the file as executable (scp does not always keep this bit)
 
-sudo ~/hsm_test -m 0xA0000000 -n 10000
+sudo ~/hsm_test -m 0xA0000000 -i
 #   -m 0xA0000000 : access the registers through /dev/mem at this physical address
-#   -n 10000      : number of random encrypt/decrypt round trips
+#   -i            : print the 96-bit chip ID (24 hex digits) and exit
 ```
 
-A successful run goes through tests T1 to T9 (T10 only with `-z`) and ends with
+Since week 2 the HSM starts **locked** after every load. Copy the printed chip ID to the PC
+(the "designer" side) and compute this chip's unlock code there:
+
+```bash
+python3 tools/ip_protect.py unlock <chip ID>
+#   unlock    : compute AES(METER_KEY, 0x00000000 || chip ID); prints 32 hex digits
+#   <chip ID> : the 24 hex digits printed by hsm_test -i
+#   (add --secret FILE before "unlock" if the bitstream was built with your own secret)
+```
+
+Back on the board:
+
+```bash
+sudo ~/hsm_test -m 0xA0000000 -u <code> -n 10000
+#   -u <code> : unlock with the 32 hex digits from ip_protect.py before testing
+#   -n 10000  : number of random encrypt/decrypt round trips
+```
+
+The code belongs to this chip only; another KV260 has another ID and needs its own code. A
+successful run goes through T0 (unlock) and tests T1 to T9 (T10 only with `-z`) and ends with
 `RESULT: ALL TESTS PASSED`. Note the `LAB_CYCLES` values (11 and 22) and the microseconds per
 round trip; they complete the week 1 baseline.
+
+To check the watermark of the running design, dump the region and verify it on the PC:
+
+```bash
+sudo ~/hsm_test -m 0xA0000000 -w > wm.txt
+#   -w      : print the 256 words of 0x400-0x7FC as "ADDR VALUE" lines and exit
+#   > wm.txt: save the output in a file instead of printing it; copy it to the PC with scp
+
+python3 tools/ip_protect.py verify wm.txt --customers customers.txt
+#   verify             : look for our author mark, then for a customer fingerprint
+#   --customers FILE   : one licensee name per line, the names used with "gen --customer"
+```
 
 To run the destructive zeroize test and then restore the device:
 
@@ -378,7 +411,9 @@ the same `uio_pdrv_genirq.of_id=generic-uio` parameter as in section 7.9.
 | `ID = 0x00000000` or another wrong value | wrong address, or a different design is loaded | Vivado Address Editor vs. `-m` argument and `reg` in `hsm.dtsi` |
 | `open /dev/mem: Permission denied` | not running as root | use `sudo` |
 | `timeout waiting for DONE` | clock not running or design held in reset | the `clocking0` node in the overlay; PL0 = 100 MHz in Vivado |
-| `HSM is zeroized` at start | a previous run used `-z`, or the HSM detected a fault | `xmutil unloadapp && xmutil loadapp hsm` |
+| `HSM is LOCKED` at start | normal after every load since week 2 | `-i`, then `ip_protect.py unlock`, then `-u <code>` |
+| `wrong unlock code` | code computed for another chip ID, or with another secret than the one the bitstream was built with | rerun `-i`; use the same `--secret` as for `gen` |
+| `HSM is zeroized` at start | a previous run used `-z`, three wrong unlock codes, or the HSM detected a fault | `xmutil unloadapp && xmutil loadapp hsm` |
 | `fault detected (illegal state or stuck core)` | the HSM saw an impossible state and zeroized itself; on a correct bitstream this should never happen in normal use | reload the bitstream; if it repeats, check timing closure in the Vivado implementation report |
 | `open failed: HSM already in use by another process` | another program has the HSM open (or a test is still running) | wait for it to finish; the lock is released automatically when that program exits |
 | Vivado validation error about an AXI clock | an enabled but unused PS AXI port | disable `M_AXI_HPM1_FPD` or clock it from `pl_clk0` |

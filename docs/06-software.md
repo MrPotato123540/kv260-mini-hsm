@@ -86,9 +86,14 @@ key.
 #define HSM_REG_DOUT0      0x30
 #define HSM_REG_CTRL       0x40
 #define HSM_REG_LAB_CYCLES 0x80
+#define HSM_REG_CHIP_ID0   0x90        /* 96-bit DNA, 0x90..0x98, most significant word first */
+#define HSM_REG_METER      0x9C        /* [0] CHIP_ID valid, [2:1] failed unlock attempts */
+#define HSM_WM_BASE        0x400       /* watermark region 0x400..0x7FC */
+#define HSM_WM_END         0x800
 ```
 
-The byte offset of each register, identical to `hsm_top.v`. Registers are 4 bytes wide, so
+The byte offset of each register, identical to `hsm_top.v`. `HSM_WM_BASE` and `HSM_WM_END`
+bound the watermark region (the end is exclusive). Registers are 4 bytes wide, so
 offsets are multiples of 4. Only the first word of `DIN` and `DOUT` is named; the other three
 are at `+4`, `+8` and `+12`.
 
@@ -108,12 +113,14 @@ are at `+4`, `+8` and `+12`.
   expression such as `HSM_ST_STATE(a | b)`.
 
 ```c
-enum { HSM_S_RESET = 0, HSM_S_LOCKED = 1, HSM_S_READY = 2, HSM_S_BUSY = 3, HSM_S_ZEROIZED = 4 };
+enum { HSM_S_RESET = 0, HSM_S_LOCKED = 1, HSM_S_READY = 2, HSM_S_BUSY = 3, HSM_S_ZEROIZED = 4,
+       HSM_S_UNLOCK = 5 };
 
 enum {
     HSM_CMD_GET_INFO = 0x01,
     HSM_CMD_ENCRYPT  = 0x02,
     HSM_CMD_DECRYPT  = 0x03,
+    HSM_CMD_UNLOCK   = 0x10,
     HSM_CMD_ZEROIZE  = 0xFF,
 };
 
@@ -125,11 +132,14 @@ enum {
     HSM_ERR_ZEROIZED   = 0x04,
     HSM_ERR_NOT_IMPL   = 0x05,
     HSM_ERR_FAULT      = 0x06,
+    HSM_ERR_LOCKED     = 0x07,
+    HSM_ERR_BAD_CODE   = 0x08,
 };
 ```
 
 Device states, commands and error codes, mirroring the `localparam`s of `hsm_top.v`.
-`HSM_ERR_FAULT` means the HSM detected an impossible situation and zeroized itself. An
+`HSM_ERR_FAULT` means the HSM detected an impossible situation and zeroized itself.
+`HSM_ERR_LOCKED` and `HSM_ERR_BAD_CODE` come from the week 2 metering lock. An
 anonymous `enum` is a common C way to define a group of named integer constants.
 
 ```c
@@ -183,7 +193,7 @@ really reads the register.
 ```c
 typedef struct {
     uint32_t id;
-    uint32_t features;    /* bit0 ENC, bit1 DEC, bit31 LAB_BUILD */
+    uint32_t features;    /* bit0 ENC, bit1 DEC, bit2 METER, bit31 LAB_BUILD */
     uint32_t slot_mask;
 } hsm_info_t;
 ```
@@ -200,6 +210,10 @@ int  hsm_encrypt(hsm_t *h, unsigned slot, const uint8_t in[16], uint8_t out[16])
 int  hsm_decrypt(hsm_t *h, unsigned slot, const uint8_t in[16], uint8_t out[16]);
 int  hsm_zeroize(hsm_t *h);
 void hsm_soft_reset(hsm_t *h);                       /* also wipes DIN and DOUT */
+
+/* Week 2 metering: read the chip ID, send it to the designer, unlock with the reply */
+int  hsm_chip_id(hsm_t *h, uint8_t id[12]);          /* 0, or HSM_ERR_LOCKED if not read yet */
+int  hsm_unlock(hsm_t *h, const uint8_t code[16]);
 
 uint32_t    hsm_status(hsm_t *h);
 uint32_t    hsm_lab_cycles(hsm_t *h);
@@ -527,6 +541,37 @@ void hsm_soft_reset(hsm_t *h) { wr(h, HSM_REG_CTRL, 0x1); }
 wipes `DIN` and `DOUT`.
 
 ```c
+int hsm_chip_id(hsm_t *h, uint8_t id[12])
+{
+    if (!(rd(h, HSM_REG_METER) & 1)) return HSM_ERR_LOCKED;
+    for (int i = 0; i < 3; i++) {
+        uint32_t w = rd(h, HSM_REG_CHIP_ID0 + 4*i);
+        id[4*i] = w >> 24; id[4*i+1] = w >> 16; id[4*i+2] = w >> 8; id[4*i+3] = w;
+    }
+    return 0;
+}
+
+int hsm_unlock(hsm_t *h, const uint8_t code[16])
+{
+    put_block(h, code);
+    int rc = run_cmd(h, HSM_CMD_UNLOCK);
+    if (rc != HSM_ERR_BUSY) hsm_soft_reset(h);   /* clears flags; LOCKED stays LOCKED */
+    return rc;
+}
+```
+
+The two week 2 functions ([9. Week 2: IP protection](09-week2-ip-protection.md)).
+
+- `hsm_chip_id` first checks bit 0 of `METER`. If the hardware has not finished reading the ID
+  (it takes about a microsecond after reset), it returns `HSM_ERR_LOCKED` rather than zeros.
+  Otherwise it unpacks the three words into 12 bytes, most significant first, the same order
+  `put_block` uses. Printed as hex, these bytes are exactly the string the designer tool
+  expects.
+- `hsm_unlock` writes the code into `DIN` and runs `UNLOCK`. The soft reset afterwards clears
+  the flags and wipes `DIN`; if the code was wrong the device stays LOCKED, because soft reset
+  never leaves LOCKED.
+
+```c
 const char *hsm_strerror(int code)
 {
     switch (code) {
@@ -612,23 +657,28 @@ adjusted, which makes it the right clock for measuring durations.
     const char *dev = "/dev/uio0";
     unsigned long phys = 0;
     long n = 10000;
-    int do_zeroize = 0, opt;
+    int do_zeroize = 0, show_id = 0, dump_wm = 0, opt;
+    const char *code_hex = NULL;
 
-    while ((opt = getopt(argc, argv, "d:m:n:z")) != -1) {
+    while ((opt = getopt(argc, argv, "d:m:n:ziwu:")) != -1) {
         switch (opt) {
         case 'd': dev = optarg; break;
         case 'm': phys = strtoul(optarg, NULL, 0); break;
         case 'n': n = strtol(optarg, NULL, 0); break;
         case 'z': do_zeroize = 1; break;
+        case 'i': show_id = 1; break;
+        case 'w': dump_wm = 1; break;
+        case 'u': code_hex = optarg; break;
         default:
-            fprintf(stderr, "usage: %s [-d /dev/uioN | -m phys_addr] [-n blocks] [-z]\n", argv[0]);
+            fprintf(stderr, "usage: %s [-d /dev/uioN | -m phys_addr] [-i | -w | -u code] [-n blocks] [-z]\n", argv[0]);
             return 2;
         }
     }
 ```
 
 - `getopt` is the standard POSIX parser for command-line options. In the option string
-  `"d:m:n:z"`, a letter followed by `:` takes a value (available in `optarg`); `z` takes none.
+  `"d:m:n:ziwu:"`, a letter followed by `:` takes a value (available in `optarg`); `z`, `i`
+  and `w` take none.
 - `strtoul` / `strtol` convert text to numbers. The base argument `0` accepts decimal (`10000`),
   hexadecimal with `0x` (`0xA0000000`) and octal with a leading `0`.
 - An unknown option prints usage to `stderr` and exits with status 2, the usual convention for
@@ -640,6 +690,9 @@ adjusted, which makes it the right clock for measuring durations.
 | `-m 0xA0000000` | connect through `/dev/mem` at this physical address | not used |
 | `-n N` | number of random round trips | 10000 |
 | `-z` | also run the destructive zeroize test | off |
+| `-i` | print the chip ID and exit | off |
+| `-w` | print the watermark region and exit | off |
+| `-u CODE` | unlock with this 32-hex-digit code before testing | not used |
 
 ```c
     hsm_t h;
@@ -678,6 +731,63 @@ bitstream (section 7) before running the test.
 ```
 
 If a previous run used `-z`, the device is still zeroized and every command would fail.
+
+The two read-only modes run before that check, right after the ID test:
+
+```c
+    if (dump_wm) {                       /* feed this to: ip_protect.py verify FILE */
+        for (uint32_t a = HSM_WM_BASE; a < HSM_WM_END; a += 4)
+            printf("%03x %08x\n", a, h.regs[a / 4]);
+        hsm_close(&h);
+        return 0;
+    }
+
+    uint8_t chip[12];
+    if (show_id) {
+        rc = hsm_chip_id(&h, chip);
+        if (rc == 0) {
+            for (int i = 0; i < 12; i++) printf("%02x", chip[i]);
+            printf("\n");
+        } else fprintf(stderr, "%s\n", hsm_strerror(rc));
+        hsm_close(&h);
+        return rc ? 1 : 0;
+    }
+```
+
+- `-w` prints the 256 words of the watermark region, one `ADDR VALUE` line each, and stops.
+  Redirected to a file (`./hsm_test -m 0xA0000000 -w > wm.txt`), it is the input of
+  `ip_protect.py verify`. It works in every state, including LOCKED and ZEROIZED, because it
+  only reads.
+- `-i` prints the 24 hex digits of the chip ID, the value the owner sends to the designer.
+
+```c
+    if (HSM_ST_STATE(hsm_status(&h)) == HSM_S_LOCKED) {
+        uint8_t code[16], wrong[16];
+        if (!code_hex || parse_hex16(code_hex, code)) {
+            printf("HSM is LOCKED. Get the chip ID with -i, compute the code with\n"
+                   "  python3 tools/ip_protect.py unlock <chip ID>\n"
+                   "and run again with -u <code>.\n");
+            hsm_close(&h);
+            return 1;
+        }
+        printf("T0 metering unlock\n");
+        memcpy(wrong, code, 16); wrong[15] ^= 1;
+        rc = hsm_unlock(&h, wrong);
+        check(rc == HSM_ERR_BAD_CODE && HSM_ST_STATE(hsm_status(&h)) == HSM_S_LOCKED,
+              "wrong code -> ERR_BAD_CODE, still LOCKED (one attempt used)");
+        rc = hsm_unlock(&h, code);
+        check(rc == 0 && HSM_ST_STATE(hsm_status(&h)) == HSM_S_READY, "correct code -> READY");
+        check(((h.regs[HSM_REG_METER / 4] >> 1) & 3) == 0, "failure counter cleared");
+        if (rc) { hsm_close(&h); return 1; }
+    }
+```
+
+**T0 — metering unlock.** Every load of the bitstream leaves the HSM locked. Without `-u` the
+program explains the three steps and stops. With a code, `parse_hex16` turns the 32 hex digits
+into 16 bytes (`%2x` reads exactly two hex digits). The test first sends the code with its last
+bit flipped, which must fail with `ERR_BAD_CODE` and keep the device locked, then the real
+code, which must reach READY and reset the failure counter. Only one of the three allowed
+attempts is spent, and the successful unlock gives them back.
 
 ```c
     printf("T2 GET_INFO\n");
@@ -854,7 +964,9 @@ cross: $(SRCS) hsm.h
 | `hsm_encrypt(h, slot, in, out)` | error code | Encrypt 16 bytes with the key in `slot`, then wipe the HSM's data registers |
 | `hsm_decrypt(h, slot, in, out)` | error code | Decrypt 16 bytes with the key in `slot`, then wipe the HSM's data registers |
 | `hsm_zeroize(h)` | error code | Erase all keys; device unusable until reset |
-| `hsm_soft_reset(h)` | — | Clear flags, wipe `DIN`/`DOUT`, abort a running operation; does not leave ZEROIZED |
+| `hsm_soft_reset(h)` | — | Clear flags, wipe `DIN`/`DOUT`, abort a running operation; does not leave LOCKED or ZEROIZED |
+| `hsm_chip_id(h, id)` | 0 or `HSM_ERR_LOCKED` | Read the 96-bit chip ID into 12 bytes |
+| `hsm_unlock(h, code)` | error code | Send `UNLOCK` with a 16-byte code |
 | `hsm_status(h)` | `STATUS` value | Raw status register |
 | `hsm_lab_cycles(h)` | cycle count | Cycles of the last command (0 in production builds) |
 | `hsm_strerror(code)` | text | Human-readable message for any return code |
@@ -865,4 +977,5 @@ size from sysfs), `take_lock` (exclusive lock), `map_regs` (lock, open and map),
 poll, honouring REJ), `crypt` (shared body of encrypt and decrypt, including the wipe).
 
 Private helpers in `hsm_test.c`: `check` (report one test), `hex` (print 16 bytes), `raw_cmd`
-(write an arbitrary 32-bit command), `now_s` (monotonic time in seconds).
+(write an arbitrary 32-bit command), `parse_hex16` (32 hex digits to 16 bytes), `now_s`
+(monotonic time in seconds).
