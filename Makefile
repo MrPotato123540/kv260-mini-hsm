@@ -7,11 +7,15 @@ all: sim
 sbox:
 	python3 tools/gen_sbox.py
 
+# Lab build (with vector check), then production build
 sim: $(RTL) $(TB) hw/rtl/aes_sbox_funcs.vh
 	mkdir -p build
 	iverilog -g2012 -I hw/rtl -o build/sim $(TB) $(RTL)
-	cd build && vvp -n sim
+	cd build && vvp -n sim | tee sim_lab.log
 	python3 tools/check_vectors.py build/vectors.txt
+	iverilog -g2012 -I hw/rtl -Ptb_hsm_top.LAB=0 -o build/sim_prod $(TB) $(RTL)
+	cd build && vvp -n sim_prod | tee sim_prod.log
+	@grep -q "ALL TESTS PASSED" build/sim_lab.log && grep -q "ALL TESTS PASSED" build/sim_prod.log
 
 sw:
 	$(MAKE) -C sw cross

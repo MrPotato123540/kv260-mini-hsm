@@ -297,8 +297,9 @@ sudo ~/hsm_test -m 0xA0000000 -n 10000
 #   -n 10000      : number of random encrypt/decrypt round trips
 ```
 
-A successful run ends with `RESULT: ALL TESTS PASSED`. Note the `LAB_CYCLES` values (11 and
-22) and the microseconds per round trip; they complete the week 1 baseline.
+A successful run goes through tests T1 to T9 (T10 only with `-z`) and ends with
+`RESULT: ALL TESTS PASSED`. Note the `LAB_CYCLES` values (11 and 22) and the microseconds per
+round trip; they complete the week 1 baseline.
 
 To run the destructive zeroize test and then restore the device:
 
@@ -377,7 +378,9 @@ the same `uio_pdrv_genirq.of_id=generic-uio` parameter as in section 7.9.
 | `ID = 0x00000000` or another wrong value | wrong address, or a different design is loaded | Vivado Address Editor vs. `-m` argument and `reg` in `hsm.dtsi` |
 | `open /dev/mem: Permission denied` | not running as root | use `sudo` |
 | `timeout waiting for DONE` | clock not running or design held in reset | the `clocking0` node in the overlay; PL0 = 100 MHz in Vivado |
-| `HSM is zeroized` at start | a previous run used `-z` | `xmutil unloadapp && xmutil loadapp hsm` |
+| `HSM is zeroized` at start | a previous run used `-z`, or the HSM detected a fault | `xmutil unloadapp && xmutil loadapp hsm` |
+| `fault detected (illegal state or stuck core)` | the HSM saw an impossible state and zeroized itself; on a correct bitstream this should never happen in normal use | reload the bitstream; if it repeats, check timing closure in the Vivado implementation report |
+| `open failed: HSM already in use by another process` | another program has the HSM open (or a test is still running) | wait for it to finish; the lock is released automatically when that program exits |
 | Vivado validation error about an AXI clock | an enabled but unused PS AXI port | disable `M_AXI_HPM1_FPD` or clock it from `pl_clk0` |
 
 In the `dmesg` command, `|` sends the output of `dmesg` (the kernel's message log) to `tail`,

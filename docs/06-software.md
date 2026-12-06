@@ -96,10 +96,12 @@ are at `+4`, `+8` and `+12`.
 #define HSM_ST_BUSY        (1u << 0)
 #define HSM_ST_DONE        (1u << 1)
 #define HSM_ST_ERR         (1u << 2)
+#define HSM_ST_REJ         (1u << 3)   /* last CMD write was rejected because the HSM was busy */
 #define HSM_ST_STATE(s)    (((s) >> 4) & 0xF)
 ```
 
-- The three status bits as masks: `0x1`, `0x2` and `0x4`. The `u` suffix makes the constant
+- The four status bits as masks: `0x1`, `0x2`, `0x4` and `0x8`. REJ is explained in
+  [4.10](04-hsm-top.md#410-the-command-state-machine). The `u` suffix makes the constant
   unsigned; shifting signed values can produce undefined behaviour in C.
 - `HSM_ST_STATE(s)` extracts bits 7 to 4 of a status value: shift right by 4, then keep the
   low four bits. The extra parentheses around `s` make the macro safe when called with an
@@ -122,26 +124,36 @@ enum {
     HSM_ERR_SLOT_EMPTY = 0x03,
     HSM_ERR_ZEROIZED   = 0x04,
     HSM_ERR_NOT_IMPL   = 0x05,
+    HSM_ERR_FAULT      = 0x06,
 };
 ```
 
-Device states, commands and error codes, mirroring the `localparam`s of `hsm_top.v`. An
+Device states, commands and error codes, mirroring the `localparam`s of `hsm_top.v`.
+`HSM_ERR_FAULT` means the HSM detected an impossible situation and zeroized itself. An
 anonymous `enum` is a common C way to define a group of named integer constants.
 
 ```c
-/* Return codes: >= 0 hardware ERRCODE, < 0 library error */
+/* Return codes: >= 0 hardware ERRCODE (HSM_ERR_BUSY comes from STATUS.REJ), < 0 library error */
 #define HSM_E_IO       (-1)
 #define HSM_E_TIMEOUT  (-2)
+#define HSM_E_IN_USE   (-3)
+
+/* One process at a time: hsm_open takes an exclusive lock on this file */
+#define HSM_LOCK_FILE  "/tmp/kv260-mini-hsm.lock"
 ```
 
 Library functions return one `int` that can mean two different things. Non-negative values are
-hardware error codes (0 is success). Negative values are problems on the software side: the
-device could not be opened, or the hardware never answered. Because hardware codes are never
-negative, the two kinds can never be confused.
+hardware error codes (0 is success); `HSM_ERR_BUSY` is the one exception, produced by the library
+when it sees the REJ bit. Negative values are problems on the software side: the device could not
+be opened, the hardware never answered, or another process is already using the HSM. Because
+hardware codes are never negative, the two kinds can never be confused.
+
+`HSM_LOCK_FILE` is the file used to keep a second process out (section 6.3).
 
 ```c
 typedef struct {
     int                fd;
+    int                lock_fd;
     volatile uint32_t *regs;
     size_t             map_size;
 } hsm_t;
@@ -150,6 +162,7 @@ typedef struct {
 A handle for one open connection:
 
 - `fd` is the file descriptor of the opened `/dev/uioN` or `/dev/mem`.
+- `lock_fd` is the file descriptor of the lock file; holding it open holds the lock.
 - `regs` points to the mapped registers. `regs[0]` is the ID register, `regs[1]` is `CMD`, and
   so on: index = byte offset / 4.
 - `map_size` remembers how much was mapped, so it can be unmapped later.
@@ -186,7 +199,7 @@ int  hsm_get_info(hsm_t *h, hsm_info_t *info);
 int  hsm_encrypt(hsm_t *h, unsigned slot, const uint8_t in[16], uint8_t out[16]);
 int  hsm_decrypt(hsm_t *h, unsigned slot, const uint8_t in[16], uint8_t out[16]);
 int  hsm_zeroize(hsm_t *h);
-void hsm_soft_reset(hsm_t *h);
+void hsm_soft_reset(hsm_t *h);                       /* also wipes DIN and DOUT */
 
 uint32_t    hsm_status(hsm_t *h);
 uint32_t    hsm_lab_cycles(hsm_t *h);
@@ -210,6 +223,7 @@ on `in[16]` promises that the input buffer is not modified.
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -219,7 +233,8 @@ static inline void wr(hsm_t *h, uint32_t off, uint32_t v) { h->regs[off / 4] = v
 static inline uint32_t rd(hsm_t *h, uint32_t off)         { return h->regs[off / 4]; }
 ```
 
-- `<fcntl.h>`: `open` and its flags. `<sys/mman.h>`: `mmap`, `munmap` and their flags.
+- `<fcntl.h>`: `open` and its flags. `<sys/file.h>`: `flock`. `<sys/mman.h>`: `mmap`, `munmap`
+  and their flags.
   `<unistd.h>`: `close`. `<stdio.h>`: file reading and `perror`. `<string.h>`: `memset` and
   `strrchr`.
 - `POLL_LIMIT` caps how many times `STATUS` is read while waiting for a command to finish.
@@ -260,22 +275,58 @@ static size_t uio_map_size(const char *dev)
 - If anything fails, the function falls back to `0x1000` (4096 bytes, one memory page), which
   is the size Vivado assigns to this design.
 
+### One process at a time
+
+```c
+/* Two processes writing DIN/CMD at the same time would mix their requests. */
+static int take_lock(hsm_t *h)
+{
+    h->lock_fd = open(HSM_LOCK_FILE, O_RDWR | O_CREAT, 0666);
+    if (h->lock_fd < 0) { perror(HSM_LOCK_FILE); return HSM_E_IO; }
+    if (flock(h->lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        close(h->lock_fd); h->lock_fd = -1;
+        return HSM_E_IN_USE;
+    }
+    return 0;
+}
+```
+
+The HSM has one set of input registers. If two programs used it at the same time, one could write
+its plaintext into `DIN` while the other writes the `CMD`, and the second program's command would
+encrypt the first program's data.
+
+- `open(HSM_LOCK_FILE, O_RDWR | O_CREAT, 0666)` opens the lock file, creating it if needed
+  (`O_CREAT`) with read/write permission for everyone (`0666`), so any user who may use the HSM
+  can also take the lock.
+- `flock(..., LOCK_EX | LOCK_NB)` asks the kernel for an **exclusive** lock (`LOCK_EX`): only one
+  holder at a time. `LOCK_NB` (*non-blocking*) makes the call fail immediately instead of waiting
+  if someone else holds it. In that case the function returns `HSM_E_IN_USE`.
+- The lock belongs to the open file. It is released automatically when the file is closed, which
+  also happens if the program crashes, so a stale lock can never block the HSM forever.
+
+This protects against well-behaved programs that use the library. A root process that maps
+`/dev/mem` directly can still ignore the lock; in this project's threat model Linux is untrusted
+anyway, and the key stays out of reach regardless.
+
 ### Mapping the registers
 
 ```c
 static int map_regs(hsm_t *h, const char *path, size_t size, off_t offset)
 {
+    int rc = take_lock(h);
+    if (rc) return rc;
     h->fd = open(path, O_RDWR | O_SYNC);
-    if (h->fd < 0) { perror(path); return HSM_E_IO; }
+    if (h->fd < 0) { perror(path); hsm_close(h); return HSM_E_IO; }
     h->map_size = size;
     void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, h->fd, offset);
-    if (p == MAP_FAILED) { perror("mmap"); close(h->fd); h->fd = -1; return HSM_E_IO; }
+    if (p == MAP_FAILED) { perror("mmap"); hsm_close(h); return HSM_E_IO; }
     h->regs = (volatile uint32_t *)p;
     return 0;
 }
 ```
 
-This helper does the actual work for both open functions.
+This helper does the actual work for both open functions. It takes the lock first; if that fails,
+nothing else is opened.
 
 - `open(path, O_RDWR | O_SYNC)`
   - `O_RDWR`: open for reading and writing.
@@ -293,43 +344,53 @@ This helper does the actual work for both open functions.
   - `h->fd`: the file to map.
   - `offset`: where in the file to start. For UIO, map 0 is at offset 0. For `/dev/mem`, the
     offset *is* the physical address.
-- On failure `mmap` returns the special value `MAP_FAILED`, not `NULL`. The file is closed so
-  that no descriptor leaks, and `fd` is set to `-1` so that a later `hsm_close` does not close
-  it a second time.
+- On failure `mmap` returns the special value `MAP_FAILED`, not `NULL`. In every failure case
+  `hsm_close` releases whatever was already opened (the lock, the device file), so no descriptor
+  leaks.
 - On success the pointer is converted to `volatile uint32_t *` and stored.
 
 ### Opening and closing
 
 ```c
-int hsm_open(hsm_t *h, const char *uio_dev)
+static void handle_init(hsm_t *h)
 {
     memset(h, 0, sizeof *h);
+    h->fd = -1;
+    h->lock_fd = -1;
+}
+
+int hsm_open(hsm_t *h, const char *uio_dev)
+{
+    handle_init(h);
     return map_regs(h, uio_dev, uio_map_size(uio_dev), 0);   /* map0 is at offset 0 */
 }
 
 /* Fallback when no UIO driver is bound; needs root. */
 int hsm_open_mem(hsm_t *h, unsigned long phys)
 {
-    memset(h, 0, sizeof *h);
+    handle_init(h);
     return map_regs(h, "/dev/mem", 0x1000, (off_t)phys);
 }
 ```
 
-Both start by clearing the handle with `memset`, then call `map_regs` with the right file,
-size and offset.
+`handle_init` clears the handle and marks both file descriptors as "not open" with `-1` (0 is a
+valid descriptor, so it cannot serve as that marker). Both open functions then call `map_regs`
+with the right file, size and offset.
 
 ```c
 void hsm_close(hsm_t *h)
 {
     if (h->regs) munmap((void *)h->regs, h->map_size);
     if (h->fd >= 0) close(h->fd);
+    if (h->lock_fd >= 0) close(h->lock_fd);    /* closing releases the lock */
     h->regs = NULL;
     h->fd = -1;
+    h->lock_fd = -1;
 }
 ```
 
-Undoes `hsm_open`: remove the mapping, close the file, and reset the fields so that calling
-`hsm_close` twice is harmless. The cast `(void *)` removes the `volatile` qualifier, which
+Undoes `hsm_open`: remove the mapping, close the device file, close the lock file (which releases
+the lock), and reset the fields so that calling `hsm_close` twice is harmless. The cast `(void *)` removes the `volatile` qualifier, which
 `munmap` does not accept.
 
 ```c
@@ -387,6 +448,8 @@ static int run_cmd(hsm_t *h, uint8_t cmd)
     wr(h, HSM_REG_CMD, cmd);
     for (int i = 0; i < POLL_LIMIT; i++) {
         uint32_t st = rd(h, HSM_REG_STATUS);
+        if (st & HSM_ST_REJ)                     /* checked first: DONE may belong to another operation */
+            return HSM_ERR_BUSY;
         if (st & HSM_ST_DONE)
             return (st & HSM_ST_ERR) ? (int)(rd(h, HSM_REG_ERRCODE) & 0xFF) : HSM_ERR_NONE;
     }
@@ -395,8 +458,13 @@ static int run_cmd(hsm_t *h, uint8_t cmd)
 ```
 
 - Writing the opcode to `CMD` starts the command in hardware.
-- The loop **polls**: it reads `STATUS` again and again until DONE is set. If ERR is also set,
-  it returns the hardware error code; otherwise it returns success.
+- The loop **polls**: it reads `STATUS` again and again.
+- If REJ is set, the HSM was busy and rejected this command. This check comes first, because in
+  that situation DONE will eventually be set by the *other* operation, and must not be mistaken
+  for the completion of ours. When a command is accepted, the hardware clears REJ, so a stale REJ
+  from an earlier rejection cannot confuse a later command.
+- Otherwise, once DONE is set, the function returns the hardware error code if ERR is set, or
+  success.
 - If DONE never appears within `POLL_LIMIT` reads, it returns `HSM_E_TIMEOUT` instead of hanging
   forever.
 
@@ -427,6 +495,7 @@ static int crypt(hsm_t *h, uint8_t cmd, unsigned slot, const uint8_t in[16], uin
     put_block(h, in);
     int rc = run_cmd(h, cmd);
     if (rc == HSM_ERR_NONE) get_block(h, out);
+    if (rc != HSM_ERR_BUSY) hsm_soft_reset(h);  /* wipe DIN/DOUT once the result has been read */
     return rc;
 }
 
@@ -442,13 +511,20 @@ the slot (`& 7` keeps the value in the valid range 0–7), writes the input bloc
 command, and reads the output only if the command succeeded. On failure `out` is left
 untouched.
 
+Finally it issues a soft reset, which wipes `DIN` and `DOUT` inside the HSM. The result has
+already been copied into the caller's buffer, so nothing is lost, and the plaintext or ciphertext
+does not stay readable in the device for whoever looks next. The soft reset is skipped after a
+REJ, because then the HSM is busy with an operation that is not ours, and a soft reset would abort
+it.
+
 ```c
 int  hsm_zeroize(hsm_t *h)    { return run_cmd(h, HSM_CMD_ZEROIZE); }
 void hsm_soft_reset(hsm_t *h) { wr(h, HSM_REG_CTRL, 0x1); }
 ```
 
 `hsm_zeroize` sends `0xFF` through `CMD` and waits for DONE. `hsm_soft_reset` writes bit 0 of
-`CTRL`; it does not wait, because a soft reset has no DONE.
+`CTRL`; it does not wait, because a soft reset has no DONE. Besides clearing the status flags, it
+wipes `DIN` and `DOUT`.
 
 ```c
 const char *hsm_strerror(int code)
@@ -467,9 +543,10 @@ Translates any return code, hardware or software, into a short message for print
 
 ## 6.4 `hsm_test.c`: the on-board test
 
-This program is the board's equivalent of the testbench. It uses only the public library
-functions (plus one direct register read for the ID), so it also serves as an example of how
-to use the library.
+This program is the board's equivalent of the testbench. It mostly uses the public library
+functions, so it also serves as an example of how to use the library. A few tests read or write
+registers directly (the ID, a malformed command, the data registers), because they check things
+the library deliberately never does.
 
 ### Helpers
 
@@ -497,6 +574,24 @@ static void hex(const char *label, const uint8_t *b)
 
 Prints 16 bytes as 32 hex digits. `%02x` means hexadecimal, at least two digits, padded with a
 leading zero.
+
+```c
+/* Raw command write, for inputs the library never produces */
+static int raw_cmd(hsm_t *h, uint32_t value)
+{
+    h->regs[HSM_REG_CMD / 4] = value;
+    for (int i = 0; i < 1000000; i++) {
+        uint32_t st = hsm_status(h);
+        if (st & HSM_ST_DONE)
+            return (st & HSM_ST_ERR) ? (int)(h->regs[HSM_REG_ERRCODE / 4] & 0xFF) : HSM_ERR_NONE;
+    }
+    return HSM_E_TIMEOUT;
+}
+```
+
+The library only ever writes 8-bit opcodes. To test how the hardware handles a malformed command,
+the test program writes a full 32-bit value to `CMD` directly and polls for the result the same
+way the library does.
 
 ```c
 static double now_s(void)
@@ -548,11 +643,12 @@ adjusted, which makes it the right clock for measuring durations.
 
 ```c
     hsm_t h;
-    if (phys ? hsm_open_mem(&h, phys) : hsm_open(&h, dev)) return 1;
+    int rc = phys ? hsm_open_mem(&h, phys) : hsm_open(&h, dev);
+    if (rc) { fprintf(stderr, "open failed: %s\n", hsm_strerror(rc)); return 1; }
 ```
 
-If `-m` was given, open through `/dev/mem`; otherwise through UIO. Any non-zero return means
-failure.
+If `-m` was given, open through `/dev/mem`; otherwise through UIO. On failure the reason is
+printed, for example "HSM already in use by another process".
 
 ### The tests
 
@@ -656,8 +752,40 @@ $$
 Slot 3 has no key, so the hardware must refuse.
 
 ```c
+    printf("T7 opcode upper bits must be zero\n");
+    rc = raw_cmd(&h, 0x00000102);
+    check(rc == HSM_ERR_UNKNOWN, "CMD = 0x00000102 -> ERR_UNKNOWN, not ENCRYPT");
+```
+
+The low byte `02` is ENCRYPT, but the upper bits are not zero, so the command must be refused
+([4.10](04-hsm-top.md#410-the-command-state-machine)).
+
+```c
+    printf("T8 data hygiene\n");
+    rc = hsm_encrypt(&h, 0, PT, out);
+    int wiped = 1;
+    for (int i = 0; i < 4; i++)
+        if (h.regs[HSM_REG_DOUT0 / 4 + i] != 0 || h.regs[HSM_REG_DIN0 / 4 + i] != 0) wiped = 0;
+    check(rc == 0 && wiped, "after an operation DIN reads 0 and DOUT has been wiped");
+```
+
+After a successful encryption through the library, all eight data registers must read as zero:
+`DIN` because it is write-only, `DOUT` because the library wiped it after reading the result.
+
+```c
+    printf("T9 one process at a time\n");
+    hsm_t h2;
+    rc = phys ? hsm_open_mem(&h2, phys) : hsm_open(&h2, dev);
+    check(rc == HSM_E_IN_USE, "second open is refused while the HSM is open");
+    if (rc == 0) hsm_close(&h2);
+```
+
+While the program still holds the HSM open, a second open must fail with `HSM_E_IN_USE`. The
+lock is tied to the open file, so this also works within a single process.
+
+```c
     if (do_zeroize) {
-        printf("T8 ZEROIZE (destructive)\n");
+        printf("T10 ZEROIZE (destructive)\n");
         rc = hsm_zeroize(&h);
         check(rc == 0 && HSM_ST_STATE(hsm_status(&h)) == HSM_S_ZEROIZED, "state = ZEROIZED");
         rc = hsm_encrypt(&h, 0, PT, out);
@@ -668,8 +796,8 @@ Slot 3 has no key, so the hardware must refuse.
     }
 ```
 
-Only with `-z`, because it disables the device until the bitstream is reloaded. It checks the
-same three things as test T8 in the testbench: the device is zeroized, encryption is refused,
+Only with `-z`, and last, because it disables the device until the bitstream is reloaded. It
+checks the same three things as test T8 in the testbench: the device is zeroized, encryption is refused,
 and a soft reset cannot undo it.
 
 ```c
@@ -719,21 +847,22 @@ cross: $(SRCS) hsm.h
 
 | Function | Returns | Purpose |
 |---|---|---|
-| `hsm_open(h, dev)` | 0 or `HSM_E_IO` | Map the registers through `/dev/uioN` |
-| `hsm_open_mem(h, phys)` | 0 or `HSM_E_IO` | Map the registers through `/dev/mem` at a physical address |
-| `hsm_close(h)` | — | Unmap and close; safe to call twice |
+| `hsm_open(h, dev)` | 0, `HSM_E_IO` or `HSM_E_IN_USE` | Take the lock and map the registers through `/dev/uioN` |
+| `hsm_open_mem(h, phys)` | 0, `HSM_E_IO` or `HSM_E_IN_USE` | Take the lock and map the registers through `/dev/mem` at a physical address |
+| `hsm_close(h)` | — | Unmap, close and release the lock; safe to call twice |
 | `hsm_get_info(h, info)` | error code | Read ID, feature bits and slot mask |
-| `hsm_encrypt(h, slot, in, out)` | error code | Encrypt 16 bytes with the key in `slot` |
-| `hsm_decrypt(h, slot, in, out)` | error code | Decrypt 16 bytes with the key in `slot` |
+| `hsm_encrypt(h, slot, in, out)` | error code | Encrypt 16 bytes with the key in `slot`, then wipe the HSM's data registers |
+| `hsm_decrypt(h, slot, in, out)` | error code | Decrypt 16 bytes with the key in `slot`, then wipe the HSM's data registers |
 | `hsm_zeroize(h)` | error code | Erase all keys; device unusable until reset |
-| `hsm_soft_reset(h)` | — | Clear flags and data; does not leave ZEROIZED |
+| `hsm_soft_reset(h)` | — | Clear flags, wipe `DIN`/`DOUT`, abort a running operation; does not leave ZEROIZED |
 | `hsm_status(h)` | `STATUS` value | Raw status register |
 | `hsm_lab_cycles(h)` | cycle count | Cycles of the last command (0 in production builds) |
 | `hsm_strerror(code)` | text | Human-readable message for any return code |
 
 Private helpers in `hsm.c`: `wr`, `rd` (single register access), `uio_map_size` (read the window
-size from sysfs), `map_regs` (open and map), `put_block`, `get_block` (byte order conversion),
-`run_cmd` (write opcode and poll), `crypt` (shared body of encrypt and decrypt).
+size from sysfs), `take_lock` (exclusive lock), `map_regs` (lock, open and map), `handle_init`
+(reset a handle), `put_block`, `get_block` (byte order conversion), `run_cmd` (write opcode and
+poll, honouring REJ), `crypt` (shared body of encrypt and decrypt, including the wipe).
 
-Private helpers in `hsm_test.c`: `check` (report one test), `hex` (print 16 bytes), `now_s`
-(monotonic time in seconds).
+Private helpers in `hsm_test.c`: `check` (report one test), `hex` (print 16 bytes), `raw_cmd`
+(write an arbitrary 32-bit command), `now_s` (monotonic time in seconds).

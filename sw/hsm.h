@@ -18,6 +18,7 @@
 #define HSM_ST_BUSY        (1u << 0)
 #define HSM_ST_DONE        (1u << 1)
 #define HSM_ST_ERR         (1u << 2)
+#define HSM_ST_REJ         (1u << 3)   /* last CMD write was rejected because the HSM was busy */
 #define HSM_ST_STATE(s)    (((s) >> 4) & 0xF)
 
 enum { HSM_S_RESET = 0, HSM_S_LOCKED = 1, HSM_S_READY = 2, HSM_S_BUSY = 3, HSM_S_ZEROIZED = 4 };
@@ -36,14 +37,20 @@ enum {
     HSM_ERR_SLOT_EMPTY = 0x03,
     HSM_ERR_ZEROIZED   = 0x04,
     HSM_ERR_NOT_IMPL   = 0x05,
+    HSM_ERR_FAULT      = 0x06,
 };
 
-/* Return codes: >= 0 hardware ERRCODE, < 0 library error */
+/* Return codes: >= 0 hardware ERRCODE (HSM_ERR_BUSY comes from STATUS.REJ), < 0 library error */
 #define HSM_E_IO       (-1)
 #define HSM_E_TIMEOUT  (-2)
+#define HSM_E_IN_USE   (-3)
+
+/* One process at a time: hsm_open takes an exclusive lock on this file */
+#define HSM_LOCK_FILE  "/tmp/kv260-mini-hsm.lock"
 
 typedef struct {
     int                fd;
+    int                lock_fd;
     volatile uint32_t *regs;
     size_t             map_size;
 } hsm_t;
@@ -62,7 +69,7 @@ int  hsm_get_info(hsm_t *h, hsm_info_t *info);
 int  hsm_encrypt(hsm_t *h, unsigned slot, const uint8_t in[16], uint8_t out[16]);
 int  hsm_decrypt(hsm_t *h, unsigned slot, const uint8_t in[16], uint8_t out[16]);
 int  hsm_zeroize(hsm_t *h);
-void hsm_soft_reset(hsm_t *h);
+void hsm_soft_reset(hsm_t *h);                       /* also wipes DIN and DOUT */
 
 uint32_t    hsm_status(hsm_t *h);
 uint32_t    hsm_lab_cycles(hsm_t *h);

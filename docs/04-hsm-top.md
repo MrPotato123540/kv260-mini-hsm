@@ -2,15 +2,16 @@
 
 **What it does:** turns the AES engine into a device that the ARM processor can use. It
 implements an AXI4-Lite slave (so the processor sees a set of 32-bit registers), decodes
-commands, enforces the security rules (key slots are never readable, zeroize cannot be undone
-by software), and drives `aes_core`.
+commands, enforces the security rules, and drives `aes_core`.
 
 **Where it sits:** it is the top module of the PL design. In Vivado it is connected to the
 processor's `M_AXI_HPM0_FPD` port through a SmartConnect.
 
 This file uses a few Verilog features that `aes_core.v` does not; they are introduced in
 section 4.2. The basic language concepts are in
-[3.1 Verilog in ten minutes](03-aes-core.md#31-verilog-in-ten-minutes).
+[3.1 Verilog in ten minutes](03-aes-core.md#31-verilog-in-ten-minutes). Several design
+decisions in this file come from the security review of week 1, described in
+[8. Week 1 security review](08-week1-security-review.md).
 
 **Contents**
 
@@ -22,7 +23,7 @@ section 4.2. The basic language concepts are in
 - [4.6 The write channel](#46-the-write-channel)
 - [4.7 Byte strobes: `apply_strb`](#47-byte-strobes-apply_strb)
 - [4.8 Registers and the AES instance](#48-registers-and-the-aes-instance)
-- [4.9 Decode wires and `set_error`](#49-decode-wires-and-set_error)
+- [4.9 Decode wires, fault detection and `set_error`](#49-decode-wires-fault-detection-and-set_error)
 - [4.10 The command state machine](#410-the-command-state-machine)
 - [4.11 The read channel](#411-the-read-channel)
 - [4.12 The measurement trigger](#412-the-measurement-trigger)
@@ -32,7 +33,7 @@ section 4.2. The basic language concepts are in
 
 ## 4.1 Overview
 
-From the processor's point of view the HSM is a 256-byte window of 32-bit registers. Inside,
+From the processor's point of view the HSM is a 4 KB window of 32-bit registers. Inside,
 four pieces of hardware run in parallel:
 
 ```
@@ -50,7 +51,7 @@ four pieces of hardware run in parallel:
       ┌──────────────────────────────────────────┐
       │ registers + command state machine (4.10) │
       └────────┬───────────────────▲─────────────┘
-               │ start, key, din   │ done, dout
+               │ start, key, din   │ done, fault, dout
                ▼                   │
              ┌──────────────────────┐
              │       aes_core       │
@@ -60,11 +61,11 @@ four pieces of hardware run in parallel:
 1. The **write channel** receives write transactions from the bus and turns each one into a
    single internal pulse, `wr_en`, together with the address, data and byte mask.
 2. The **register block and command state machine** react to those pulses: they store input
-   data, execute commands, track the device state and report status.
+   data, execute commands, track the device state, detect faults and report status.
 3. The **AES core** performs the actual encryption or decryption.
 4. The **read channel** answers read transactions by selecting the requested register.
 
-The device has three active states in week 1:
+The device has three legal states in week 1:
 
 | State | Value | Meaning |
 |---|---|---|
@@ -72,8 +73,9 @@ The device has three active states in week 1:
 | `ST_BUSY` | 3 | AES is running |
 | `ST_ZEROIZED` | 4 | All keys erased; every command is rejected until hardware reset |
 
-`ST_RESET` (0) and `ST_LOCKED` (1) are defined for later: in week 2 the device will start in
-`ST_LOCKED` and stay there until it is unlocked by the metering protocol.
+`ST_RESET` (0) and `ST_LOCKED` (1) are reserved names. In week 2 the device will start in
+`ST_LOCKED`; until then both values are treated like every other unused value: as an
+**illegal state** that immediately zeroizes the device.
 
 ---
 
@@ -96,6 +98,10 @@ for the read multiplexer.
 
 **`generate`.** Chooses, at build time, which hardware to create. It works like `#if` in C:
 the branch not taken does not exist on the chip at all.
+
+**Synthesis attributes.** `(* name = "value" *)` in front of a declaration passes an
+instruction to the synthesis tool; simulators ignore it. This file uses
+`(* fsm_encoding = "none" *)`, explained in section 4.8.
 
 **Ascending part-select.** `x[8*b +: 8]` selects 8 bits counting *up* from bit `8*b`: for
 `b = 0` that is `[7:0]`, for `b = 1` it is `[15:8]`.
@@ -137,18 +143,20 @@ returns zero (read).
 ```verilog
 // Mini HSM top level: AXI4-Lite register block + command FSM around aes_core.
 //
-// Register map (byte offsets, 32-bit access):
-//   0x00 ID          R    0x48534D01 ("HSM", version 1)
+// Register map (byte offsets, 32-bit access, 4 KB window):
+//   0x000 ID          R    0x48534D01 ("HSM", version 1)
 //   ...
-//   0x80 LAB_CYCLES  R    cycles of last command (LAB_BUILD=1 only)
+//   0x080 LAB_CYCLES  R    cycles of last command (LAB_BUILD=1 only)
 //
-// Key slots are never readable over AXI. ZEROIZED is left only by hardware reset.
+// Rules: key slots are never readable; only READY accepts commands; any state
+// outside READY/BUSY/ZEROIZED, a stuck AES core or a core fault zeroizes the
+// device with ERR_FAULT; ZEROIZED is left only by hardware reset.
 `timescale 1ns / 1ps
 ```
 
-The comment repeats the register map so that the file can be understood on its own; the full
-table is in [the README](../README.md) and in `sw/hsm.h`. The last line states the two security
-rules the rest of the file enforces.
+The comment repeats the register map so that the file can be understood on its own (the full
+table is in section 4.11 and in `sw/hsm.h`) and lists the four rules the rest of the file
+enforces.
 
 ```verilog
 module hsm_top #(
@@ -161,12 +169,12 @@ module hsm_top #(
 - `KEY0` is the 128-bit key for slot 0. Its default is the FIPS-197 test key, so the official
   test vector can be checked. In week 6 it will be replaced by a key derived from a PUF.
 - `LAB_BUILD` selects between the laboratory build (1), which contains measurement helpers for
-  the attack weeks, and the production build (0), which does not.
+  the attack weeks, and the production build (0), which does not. The testbench checks both.
 
 ```verilog
     input  wire        s_axi_aclk,
     input  wire        s_axi_aresetn,
-    input  wire [7:0]  s_axi_awaddr,
+    input  wire [11:0] s_axi_awaddr,
     input  wire        s_axi_awvalid,
     output reg         s_axi_awready,
     input  wire [31:0] s_axi_wdata,
@@ -176,7 +184,7 @@ module hsm_top #(
     output reg  [1:0]  s_axi_bresp,
     output reg         s_axi_bvalid,
     input  wire        s_axi_bready,
-    input  wire [7:0]  s_axi_araddr,
+    input  wire [11:0] s_axi_araddr,
     input  wire        s_axi_arvalid,
     output reg         s_axi_arready,
     output reg  [31:0] s_axi_rdata,
@@ -191,9 +199,12 @@ module hsm_top #(
   automatically groups the ports into one AXI4-Lite interface in the block design.
 - `s_axi_aclk` is the bus clock and `s_axi_aresetn` the active-low bus reset. The whole module
   runs on this one clock.
-- The addresses are 8 bits wide: the register window is 256 bytes, which covers everything up
-  to `0x80` with room to grow. Vivado assigns a 4 KB window; the upper address bits are simply
-  not connected, so the 256 bytes repeat within it.
+- The addresses are **12 bits** wide, exactly the size of the 4 KB window Vivado assigns
+  ($2^{12} = 4096$). Every address is decoded completely, so each register exists at exactly one
+  address. An earlier version decoded only 8 bits; the registers then repeated 16 times inside
+  the window, and a write to `0x104` acted like a write to `CMD`. Several inputs mapping to the
+  same behaviour is precisely the kind of unspecified-input effect the course's first week warns
+  about.
 - Signals driven by this module (`*ready`, `bresp`, `bvalid`, `rdata`, `rresp`, `rvalid`) are
   `output reg` because they are assigned in clocked blocks.
 - `lab_trigger` is the measurement trigger described in section 4.12.
@@ -213,9 +224,9 @@ Short aliases. A `wire` declared with a value is shorthand for a wire plus an `a
     localparam [31:0] HSM_ID = 32'h48534D01;
 ```
 
-The identification value read at offset `0x00`. The bytes `48 53 4D` are the ASCII codes of
+The identification value read at offset `0x000`. The bytes `48 53 4D` are the ASCII codes of
 `H`, `S`, `M`, and `01` is the version. Software reads this first to confirm that it is talking
-to the right device and that a bitstream is loaded.
+to the right device.
 
 ```verilog
     localparam [7:0] CMD_GET_INFO = 8'h01, CMD_ENCRYPT = 8'h02, CMD_DECRYPT = 8'h03,
@@ -223,30 +234,47 @@ to the right device and that a bitstream is loaded.
 
     localparam [7:0] ERR_NONE       = 8'h00,
                      ERR_UNKNOWN    = 8'h01,
-                     ERR_BUSY       = 8'h02,
+                     ERR_BUSY       = 8'h02,   // reported by software from STATUS.REJ
                      ERR_SLOT_EMPTY = 8'h03,
                      ERR_ZEROIZED   = 8'h04,
-                     ERR_NOT_IMPL   = 8'h05;
+                     ERR_NOT_IMPL   = 8'h05,
+                     ERR_FAULT      = 8'h06;
 
     localparam [3:0] ST_RESET = 4'd0, ST_LOCKED = 4'd1, ST_READY = 4'd2,
                      ST_BUSY  = 4'd3, ST_ZEROIZED = 4'd4;
 ```
 
 Names for the command opcodes, error codes and device states. The same values appear in
-`sw/hsm.h`; the two files must always match. States are 4 bits wide because they are reported
-in a 4-bit field of the `STATUS` register.
+`sw/hsm.h`; the two files must always match.
+
+- `ERR_BUSY` is no longer written to `ERRCODE` by the hardware. A command that arrives while
+  the device is busy sets the `REJ` bit of `STATUS` instead (section 4.10), and the software
+  library turns that into `ERR_BUSY`. The constant stays so that both sides share one list of
+  codes.
+- `ERR_FAULT` reports that the device zeroized itself because it detected an impossible
+  situation (section 4.9).
+- States are 4 bits wide because they are reported in a 4-bit field of `STATUS`.
+
+```verilog
+    // Longest legal operation is 22 cycles (decrypt); anything far beyond is a fault.
+    localparam [31:0] BUSY_LIMIT = 32'd64;
+```
+
+The limit for the watchdog in section 4.9. Decryption, the longest operation, takes 22 cycles
+from the command write to completion; 64 leaves a generous margin while still catching a stuck
+core within less than a microsecond.
 
 ---
 
 ## 4.6 The write channel
 
 ```verilog
-    reg  [7:0]  aw_addr_q;
+    reg  [11:0] aw_addr_q;
     reg         aw_have, w_have;
     reg  [31:0] w_data_q;
     reg  [3:0]  w_strb_q;
     reg         wr_en;
-    reg  [7:0]  wr_addr;
+    reg  [11:0] wr_addr;
     reg  [31:0] wr_data;
     reg  [3:0]  wr_strb;
 ```
@@ -268,8 +296,8 @@ happened".
             s_axi_awready <= 1'b0; s_axi_wready <= 1'b0;
             s_axi_bvalid  <= 1'b0; s_axi_bresp  <= 2'b00;
             aw_have <= 1'b0; w_have <= 1'b0;
-            aw_addr_q <= 8'h0; w_data_q <= 32'h0; w_strb_q <= 4'h0;
-            wr_addr <= 8'h0; wr_data <= 32'h0; wr_strb <= 4'h0;
+            aw_addr_q <= 12'h0; w_data_q <= 32'h0; w_strb_q <= 4'h0;
+            wr_addr <= 12'h0; wr_data <= 32'h0; wr_strb <= 4'h0;
         end else begin
             s_axi_awready <= 1'b0;
             s_axi_wready  <= 1'b0;
@@ -310,7 +338,8 @@ stored, and `aw_have` remembers it.
 ```
 
 The same logic for the write data and byte mask. The two blocks are independent, so address
-and data can arrive in either order or together, as the protocol allows.
+and data can arrive in either order or together, as the protocol allows. Test T19 checks the
+case where the data arrives first.
 
 ```verilog
             if (aw_have && w_have && !s_axi_bvalid) begin
@@ -372,15 +401,15 @@ with only one strobe bit set.
 
 The function builds the new register value byte by byte: where the strobe bit is 1 it takes
 the byte from the new data, otherwise it keeps the old byte. The `DIN` registers use it, so
-partial writes behave as the protocol requires.
+partial writes behave as the protocol requires (test T19).
 
 ---
 
 ## 4.8 Registers and the AES instance
 
 ```verilog
-    reg  [3:0]   hsm_state;
-    reg          st_done, st_err;
+    (* fsm_encoding = "none" *) reg [3:0] hsm_state;   // keep our encoding so the legality check survives synthesis
+    reg          st_done, st_err, st_rej;
     reg  [7:0]   err_code;
     reg  [2:0]   slot;
     reg  [127:0] din;
@@ -392,70 +421,105 @@ partial writes behave as the protocol requires.
 | Register | Purpose |
 |---|---|
 | `hsm_state` | the device state (`ST_READY`, `ST_BUSY`, `ST_ZEROIZED`) |
-| `st_done` | the DONE bit of `STATUS`: the last command has finished |
-| `st_err` | the ERR bit of `STATUS`: the last command failed |
-| `err_code` | why it failed (`ERRCODE` register) |
+| `st_done` | the DONE bit of `STATUS`: the last accepted command has finished |
+| `st_err` | the ERR bit of `STATUS`: the last accepted command failed |
+| `st_rej` | the REJ bit of `STATUS`: the last command write was rejected because the device was busy |
+| `err_code` | why the last accepted command failed (`ERRCODE` register) |
 | `slot` | the selected key slot, 0 to 7 |
 | `din` | the 128-bit input block (`DIN0`–`DIN3`) |
 | `dout` | the 128-bit output block (`DOUT0`–`DOUT3`) |
 | `key_valid` | one bit per slot: 1 if that slot holds a key |
-| `cycle_cnt` | counts cycles while busy |
+| `cycle_cnt` | counts cycles while busy; also feeds the watchdog |
 | `last_cycles` | the count of the last finished command (`LAB_CYCLES`) |
 
 DONE and ERR are *sticky*: they stay set after a command finishes, so software can poll for
-them at its own pace, and they are cleared when the next command is written.
+them at its own pace, and they are cleared when the next command is accepted.
+
+**The attribute on `hsm_state`.** `hsm_state` is 4 bits wide: 16 possible values, of which only
+3 are legal. Without the attribute, Vivado may recognise the register as a state machine,
+re-encode it, and treat the 13 unused values as don't-care conditions, removing the logic that
+checks for them, because no line of code ever assigns them. `(* fsm_encoding = "none" *)`
+keeps the encoding as written, so the legality check in section 4.9 survives synthesis.
 
 ```verilog
     reg          aes_start, aes_decrypt, aes_clear;
     reg  [127:0] aes_key;
-    wire         aes_busy, aes_done;
+    wire         aes_busy, aes_done, aes_fault;
     wire [127:0] aes_dout;
 
     aes_core u_aes (
         .clk(clk), .rst_n(rst_n), .clear(aes_clear),
         .start(aes_start), .decrypt(aes_decrypt),
         .key(aes_key), .din(din),
-        .busy(aes_busy), .done(aes_done), .dout(aes_dout)
+        .busy(aes_busy), .done(aes_done), .fault(aes_fault), .dout(aes_dout)
     );
 ```
 
 The signals going *into* the core are `reg`s driven by the command state machine; the signals
 coming *out* of it are `wire`s. The core's `din` is connected directly to the `din` register,
-so the block written by software is exactly what the core reads at `start`.
+so the block written by software is exactly what the core reads at `start`. `aes_fault` is the
+core's report that it found itself in an illegal state
+([3.9](03-aes-core.md#39-the-clocked-block-the-state-machine)).
 
-`aes_key` is a separate register holding the key only while an operation is being started; it
-is cleared as soon as the operation completes, so the key does not sit in an extra register
-any longer than necessary.
+`aes_key` holds the key only while an operation is being started; it is cleared as soon as the
+operation completes, so the key does not sit in an extra register any longer than necessary.
 
 ---
 
-## 4.9 Decode wires and `set_error`
+## 4.9 Decode wires, fault detection and `set_error`
 
 ```verilog
     // Only slot 0 exists in week 1
     wire [127:0] slot_key = (slot == 3'd0) ? KEY0 : 128'h0;
 ```
 
-A multiplexer that produces the key of the selected slot. In week 1 only slot 0 has a key;
-the other slots return zero, but they are never used, because their `key_valid` bits are 0.
-In week 6, slots 1 to 7 will be filled with `UNWRAP` and slot 0 will come from the PUF.
+A multiplexer that produces the key of the selected slot. In week 1 only slot 0 has a key. The
+other slots yield zero, which is why section 4.10 refuses them with two independent checks: an
+all-zero key is a key everyone knows.
 
 ```verilog
-    wire is_cmd_write  = wr_en && (wr_addr == 8'h04);
-    wire is_ctrl_write = wr_en && (wr_addr == 8'h40);
-    wire zeroize_req   = (is_cmd_write  && wr_data[7:0] == CMD_ZEROIZE) ||
-                         (is_ctrl_write && wr_strb[0]   && wr_data[1]);
-    wire soft_reset    =  is_ctrl_write && wr_strb[0]   && wr_data[0];
+    wire is_cmd_write  = wr_en && (wr_addr == 12'h004);
+    wire is_ctrl_write = wr_en && (wr_addr == 12'h040);
+    wire zeroize_req   = (is_cmd_write  && wr_data == {24'h0, CMD_ZEROIZE}) ||
+                         (is_ctrl_write && wr_strb[0] && wr_data[1]);
+    wire soft_reset    =  is_ctrl_write && wr_strb[0] && wr_data[0];
 ```
 
-- `is_cmd_write` is 1 in the cycle a write to `CMD` (`0x04`) arrives.
-- `is_ctrl_write` is 1 in the cycle a write to `CTRL` (`0x40`) arrives.
-- `zeroize_req` is 1 if either `0xFF` is written to `CMD` or bit 1 of `CTRL` is written as 1.
-  Two paths lead to the same action; `CTRL` is useful because it works regardless of the
-  current command state.
+- `is_cmd_write` is 1 in the cycle a write to `CMD` (`0x004`) arrives; `is_ctrl_write` likewise
+  for `CTRL` (`0x040`).
+- `zeroize_req` is 1 if exactly `0x000000FF` is written to `CMD`, or if bit 1 of `CTRL` is
+  written as 1. The full 32-bit comparison means `0x000001FF` is *not* a zeroize; it is an
+  invalid command (section 4.10). The `CTRL` path remains available as a simple, unconditional
+  way to zeroize.
 - `soft_reset` is 1 if bit 0 of `CTRL` is written as 1.
 - `wr_strb[0]` checks that the byte containing bits 0 and 1 was actually written; otherwise
   those bits in `wr_data` are not meaningful.
+
+```verilog
+    // Every value outside these three is an unspecified state (bit flip, fault,
+    // power-up without reset) and must never behave like READY.
+    wire state_legal = (hsm_state == ST_READY) || (hsm_state == ST_BUSY) ||
+                       (hsm_state == ST_ZEROIZED);
+    wire busy_stuck  = (hsm_state == ST_BUSY) && (cycle_cnt >= BUSY_LIMIT);
+    wire fault       = !state_legal || busy_stuck || aes_fault;
+```
+
+These three wires implement the main lesson of the course's first week: a state machine must
+have a defined, safe answer for **every** state it can physically be in, not only for the ones
+in its specification.
+
+- `state_legal` is 1 only for the three legal states. The other 13 values cannot be produced by
+  any line of this code, but they can appear after a bit flip, a voltage or clock glitch, or if
+  the register powers up with a value before reset takes effect. An earlier version decoded
+  commands with "if not ZEROIZED and not BUSY, then accept", so every unspecified value behaved
+  like READY. In week 2, where `ST_LOCKED` will guard the device, that would have let a single
+  bit flip skip the lock: the hidden-state backdoor from the course, reproduced exactly.
+- `busy_stuck` is the **watchdog**: if the device has been BUSY for 64 cycles without a
+  completion, something is wrong. Before this check existed, an illegal state inside the core
+  left the device waiting forever.
+- `fault` combines the three causes. Section 4.10 reacts to it exactly like a zeroize, but
+  reports `ERR_FAULT`. For an HSM, the safe reaction to "something impossible happened" is to
+  destroy its secrets, not to carry on.
 
 ```verilog
     task automatic set_error;
@@ -488,6 +552,7 @@ Defaults: `aes_start` and `aes_clear` are one-cycle pulses.
             hsm_state   <= ST_READY;      // becomes ST_LOCKED in week 2
             st_done     <= 1'b0;
             st_err      <= 1'b0;
+            st_rej      <= 1'b0;
             err_code    <= ERR_NONE;
             slot        <= 3'd0;
             din         <= 128'h0;
@@ -501,37 +566,36 @@ Defaults: `aes_start` and `aes_clear` are one-cycle pulses.
 ```
 
 Hardware reset brings the device to `ST_READY` with only slot 0 valid. The underscores in
-`8'b0000_0001` are only for readability; Verilog ignores them. This is also the **only** way
-out of `ST_ZEROIZED`: `key_valid` gets its initial value back here and nowhere else.
+`8'b0000_0001` are only for readability. This is the **only** way out of `ST_ZEROIZED`:
+`key_valid` gets its initial value back here and nowhere else.
 
 ```verilog
             if (hsm_state == ST_BUSY) cycle_cnt <= cycle_cnt + 32'd1;
 ```
 
-Counts the cycles spent in `ST_BUSY`. The value is saved when the operation completes and is
-readable as `LAB_CYCLES`.
+Counts the cycles spent in `ST_BUSY`, for `LAB_CYCLES` and for the watchdog.
 
 ```verilog
             if (wr_en) case (wr_addr)
-                8'h10: if (wr_strb[0]) slot <= wr_data[2:0];
-                8'h20: din[127:96] <= apply_strb(din[127:96], wr_data, wr_strb);
-                8'h24: din[95:64]  <= apply_strb(din[95:64],  wr_data, wr_strb);
-                8'h28: din[63:32]  <= apply_strb(din[63:32],  wr_data, wr_strb);
-                8'h2C: din[31:0]   <= apply_strb(din[31:0],   wr_data, wr_strb);
+                12'h010: if (wr_strb[0]) slot <= wr_data[2:0];
+                12'h020: din[127:96] <= apply_strb(din[127:96], wr_data, wr_strb);
+                12'h024: din[95:64]  <= apply_strb(din[95:64],  wr_data, wr_strb);
+                12'h028: din[63:32]  <= apply_strb(din[63:32],  wr_data, wr_strb);
+                12'h02C: din[31:0]   <= apply_strb(din[31:0],   wr_data, wr_strb);
                 default: ;
             endcase
 ```
 
 Plain data registers. A write to `SLOT` stores the low three bits. A write to `DIN0`–`DIN3`
 updates the matching quarter of `din`; `DIN0` is the most significant word, which is where
-byte 0 of the block lives. `default: ;` does nothing for other addresses (the commands are
-handled below).
+byte 0 of the block lives. `default: ;` does nothing for other addresses.
 
 ```verilog
             // Handled outside the priority chain so a completion is never lost
             // when a command write arrives in the same cycle. Writes below win.
             if (hsm_state == ST_BUSY && aes_done) begin
                 dout        <= aes_dout;
+                din         <= 128'h0;          // input no longer needed
                 aes_key     <= 128'h0;
                 last_cycles <= cycle_cnt;
                 st_done     <= 1'b1;
@@ -540,20 +604,20 @@ handled below).
 ```
 
 **Completion.** When the core signals `done` while the device is busy, the result is copied
-to `dout`, the key copy is erased, the cycle count is saved, DONE is set and the device returns
-to `ST_READY`.
+to `dout`, the input block and the key copy are erased, the cycle count is saved, DONE is set
+and the device returns to `ST_READY`.
 
 This `if` is deliberately **not** part of the `if / else if` chain that follows. `aes_done` is
 high for exactly one cycle. If this check were one of the `else if` branches, then in a cycle
 where a command write *and* `aes_done` happened together, only the command branch would run,
-the completion would be missed, and the device would stay in `ST_BUSY` forever. As a separate
-`if`, it always runs. If a branch below also assigns to the same registers in the same cycle,
-that branch wins, because it comes later in the block. That is exactly the right outcome: a
-zeroize in the same cycle must override the completion and discard the result.
+the completion would be missed, and the device would stay in `ST_BUSY`. As a separate `if`, it
+always runs; if a branch below also assigns to the same registers in the same cycle, that
+branch wins, because it comes later in the block. That is exactly right: a zeroize or fault in
+the same cycle must override the completion and discard the result.
 
 ```verilog
-            // Priority 1: zeroize, even while busy
-            if (zeroize_req) begin
+            // Priority 1: zeroize, requested or forced by a fault
+            if (zeroize_req || fault) begin
                 hsm_state <= ST_ZEROIZED;
                 key_valid <= 8'h00;
                 aes_clear <= 1'b1;
@@ -561,28 +625,33 @@ zeroize in the same cycle must override the completion and discard the result.
                 din       <= 128'h0;
                 dout      <= 128'h0;
                 st_done   <= 1'b1;
-                st_err    <= 1'b0;
-                err_code  <= ERR_NONE;
+                st_rej    <= 1'b0;
+                st_err    <= fault;
+                err_code  <= fault ? ERR_FAULT : ERR_NONE;
             end
 ```
 
-**Zeroize** has the highest priority and is accepted in every state, including `ST_BUSY`. In
-an emergency the device must not wait for its current job.
+**Zeroize** has the highest priority and is accepted in every state, including `ST_BUSY`. A
+detected **fault** takes the same path.
 
 - `key_valid <= 8'h00;` marks every slot empty.
 - `aes_clear <= 1'b1;` wipes the core's internal state and round key on the next edge, which
   also aborts any running operation.
 - `aes_key`, `din` and `dout` are cleared, so neither the key nor any data or partial result
   remains in this module.
-- DONE is set without ERR: the zeroize command itself succeeded.
+- A requested zeroize sets DONE without ERR (the command succeeded). A fault sets ERR with
+  `ERR_FAULT`, so software can tell the two apart.
 
 ```verilog
-            // Priority 2: soft reset (does not leave ZEROIZED)
+            // Priority 2: soft reset, only from READY or BUSY
             else if (soft_reset) begin
-                if (hsm_state == ST_BUSY) aes_clear <= 1'b1;
-                if (hsm_state != ST_ZEROIZED) hsm_state <= ST_READY;
+                if (hsm_state == ST_BUSY) begin
+                    aes_clear <= 1'b1;
+                    hsm_state <= ST_READY;
+                end
                 st_done  <= 1'b0;
                 st_err   <= 1'b0;
+                st_rej   <= 1'b0;
                 err_code <= ERR_NONE;
                 din      <= 128'h0;
                 dout     <= 128'h0;
@@ -590,40 +659,54 @@ an emergency the device must not wait for its current job.
             end
 ```
 
-**Soft reset** clears the flags and the data registers and aborts a running operation. The
-important line is `if (hsm_state != ST_ZEROIZED) hsm_state <= ST_READY;`: a soft reset never
-leaves `ST_ZEROIZED`, and `key_valid` is not touched at all. Software is untrusted in this
-design; if a single register write could undo a zeroize, zeroize would be worthless.
+**Soft reset** clears the flags and wipes the data registers. If an operation is running, it is
+aborted and the device returns to READY. In `ST_ZEROIZED` the state does not change, and
+`key_valid` is never touched: software is untrusted in this design, and if a single register
+write could undo a zeroize, zeroize would be worthless. Illegal states never get here, because
+the fault branch above catches them first. The software library uses soft reset after every
+operation to wipe the input and output registers (see [6.3](06-software.md#63-hsmc-the-library)).
 
 ```verilog
             // Priority 3: command
             else if (is_cmd_write) begin
-                st_done  <= 1'b0;
-                st_err   <= 1'b0;
-                err_code <= ERR_NONE;
-                if (hsm_state == ST_ZEROIZED)
-                    set_error(ERR_ZEROIZED);
-                else if (hsm_state == ST_BUSY)
-                    set_error(ERR_BUSY);
-                else case (wr_data[7:0])
+                if (hsm_state == ST_BUSY)
+                    st_rej <= 1'b1;             // rejected; the running operation keeps its status
+                else begin
+                    st_done  <= 1'b0;
+                    st_err   <= 1'b0;
+                    st_rej   <= 1'b0;
+                    err_code <= ERR_NONE;
+                    dout     <= 128'h0;         // never show an old result for a new command
+                    if (hsm_state != ST_READY)
+                        set_error(ERR_ZEROIZED);
+                    else if (wr_data[31:8] != 24'h0)
+                        set_error(ERR_UNKNOWN);
+                    else case (wr_data[7:0])
 ```
 
-**A command.** The three lines at the top clear the flags of the previous command. If a branch
-below calls `set_error` or sets `st_done`, that later assignment wins. Then:
+**A command.**
 
-- In `ST_ZEROIZED`, every command (including `GET_INFO`) is rejected.
-- In `ST_BUSY`, the command is rejected with `ERR_BUSY`. The running operation is not
-  disturbed; it completes normally.
-- Otherwise the opcode in the low byte of the written value is decoded.
+- **While BUSY**, the command is rejected by setting only `REJ`. DONE, ERR and ERRCODE are left
+  alone, because they belong to the operation that is still running. An earlier version used
+  `set_error(ERR_BUSY)` here, which made `STATUS` show BUSY, DONE and ERR all at once, and left
+  ERR set after the first operation completed successfully: status combinations the
+  specification never defined. The software treated a successful operation as a failure.
+- **Otherwise** the command is accepted: the flags of the previous command and the old result
+  are cleared. If a branch below calls `set_error` or sets `st_done`, that later assignment wins.
+- The only legal state that reaches the `if (hsm_state != ST_READY)` line is `ST_ZEROIZED`, so
+  this rejects every command after a zeroize. Writing it as "not READY" rather than "is
+  ZEROIZED" means that commands are accepted in exactly one state, whatever else happens.
+- `wr_data[31:8] != 24'h0` rejects commands whose upper 24 bits are not zero. Before this check,
+  `0x00000102` was executed as ENCRYPT: every command had $2^{24}$ different spellings.
 
 ```verilog
-                    CMD_GET_INFO: begin
-                        dout    <= {HSM_ID,
-                                    (LAB_BUILD ? 32'h8000_0000 : 32'h0) | 32'h0000_0003, // bit0 ENC, bit1 DEC, bit31 LAB
-                                    {24'h0, key_valid},
-                                    32'h0};
-                        st_done <= 1'b1;
-                    end
+                        CMD_GET_INFO: begin
+                            dout    <= {HSM_ID,
+                                        (LAB_BUILD ? 32'h8000_0000 : 32'h0) | 32'h0000_0003, // bit0 ENC, bit1 DEC, bit31 LAB
+                                        {24'h0, key_valid},
+                                        32'h0};
+                            st_done <= 1'b1;
+                        end
 ```
 
 `GET_INFO` fills the four output words in one cycle:
@@ -635,37 +718,41 @@ below calls `set_error` or sets `st_done`, that later assignment wins. Then:
 | `DOUT2` | `key_valid`, the mask of filled slots |
 | `DOUT3` | 0, reserved |
 
-`|` is bitwise OR, used to combine the feature bits. It completes immediately, so DONE is set
-in the same cycle.
-
 ```verilog
-                    CMD_ENCRYPT, CMD_DECRYPT: begin
-                        if (!key_valid[slot])
-                            set_error(ERR_SLOT_EMPTY);
-                        else begin
-                            aes_key     <= slot_key;
-                            aes_decrypt <= (wr_data[7:0] == CMD_DECRYPT);
-                            aes_start   <= 1'b1;
-                            cycle_cnt   <= 32'h0;
-                            hsm_state   <= ST_BUSY;
+                        CMD_ENCRYPT, CMD_DECRYPT: begin
+                            // Two independent checks: a single flipped key_valid bit
+                            // must not turn an empty slot into a usable (all-zero) key.
+                            if (slot != 3'd0 || !key_valid[slot])
+                                set_error(ERR_SLOT_EMPTY);
+                            else begin
+                                aes_key     <= slot_key;
+                                aes_decrypt <= (wr_data[7:0] == CMD_DECRYPT);
+                                aes_start   <= 1'b1;
+                                cycle_cnt   <= 32'h0;
+                                hsm_state   <= ST_BUSY;
+                            end
                         end
-                    end
 ```
 
 `ENCRYPT` and `DECRYPT` share one branch (a `case` item may list several values).
 
-- `key_valid[slot]` selects the bit of the chosen slot; if it is 0, the command fails.
+- The slot must be 0 **and** its `key_valid` bit must be set. With only the `key_valid` check, a
+  single flipped bit made slot 1 usable, and slot 1's key is all zeros, so the HSM would have
+  encrypted with a key known to everyone. The course's encoder example shows the same pattern:
+  an unspecified input producing an output that coincides with a valid one. In week 6, when
+  slots 1–7 hold real keys, the first condition will become a second, independent record of
+  which slots are filled.
 - Otherwise the key, the direction and the `start` pulse are all set on the same edge. On the
-  next edge the core sees `start = 1` together with the correct key and direction, and copies
-  them. `din` was already written by software before the command.
-- The cycle counter is reset and the device enters `ST_BUSY`.
+  next edge the core sees `start = 1` together with the correct key and direction. The cycle
+  counter is reset and the device enters `ST_BUSY`.
 
 ```verilog
-                    8'h10, 8'h20, 8'h30, 8'h31, 8'h32, 8'h40, 8'h41:   // planned for later weeks
-                        set_error(ERR_NOT_IMPL);
-                    default:
-                        set_error(ERR_UNKNOWN);
-                endcase
+                        8'h10, 8'h20, 8'h30, 8'h31, 8'h32, 8'h40, 8'h41:   // planned for later weeks
+                            set_error(ERR_NOT_IMPL);
+                        default:
+                            set_error(ERR_UNKNOWN);
+                    endcase
+                end
             end
         end
     end
@@ -675,16 +762,16 @@ Opcodes reserved for later weeks (`UNLOCK`, `SIGN`, `GET_RANDOM`, `ENROLL`, `AUT
 `UNWRAP`) report `ERR_NOT_IMPL`, so software can tell "not yet" from "never". Everything else
 reports `ERR_UNKNOWN`.
 
-**The priority order at a glance.** In any single cycle, if several things happen at once,
-the later item wins wherever they touch the same register:
+**The priority order at a glance.** In any single cycle, if several things happen at once, the
+later item wins wherever they touch the same register:
 
 1. completion of a running operation
-2. zeroize
+2. zeroize or fault
 3. soft reset
 4. command
 
-Zeroize, soft reset and command are mutually exclusive (`if / else if`), and each of them
-overrides the completion step where they overlap.
+Items 2 to 4 are mutually exclusive (`if / else if`), and each of them overrides the completion
+step where they overlap.
 
 ---
 
@@ -694,46 +781,59 @@ overrides the completion step where they overlap.
     reg [31:0] rd_mux;
     always @(*) begin
         case (s_axi_araddr)
-            8'h00: rd_mux = HSM_ID;
-            8'h08: rd_mux = {24'h0, hsm_state, 1'b0, st_err, st_done, (hsm_state == ST_BUSY)};
-            8'h0C: rd_mux = {24'h0, err_code};
-            8'h10: rd_mux = {29'h0, slot};
-            8'h20: rd_mux = din[127:96];
-            8'h24: rd_mux = din[95:64];
-            8'h28: rd_mux = din[63:32];
-            8'h2C: rd_mux = din[31:0];
-            8'h30: rd_mux = dout[127:96];
-            8'h34: rd_mux = dout[95:64];
-            8'h38: rd_mux = dout[63:32];
-            8'h3C: rd_mux = dout[31:0];
-            8'h80: rd_mux = LAB_BUILD ? last_cycles : 32'h0;
+            12'h000: rd_mux = HSM_ID;
+            12'h008: rd_mux = {24'h0, hsm_state, st_rej, st_err, st_done, (hsm_state == ST_BUSY)};
+            12'h00C: rd_mux = {24'h0, err_code};
+            12'h010: rd_mux = {29'h0, slot};
+            12'h030: rd_mux = dout[127:96];
+            12'h034: rd_mux = dout[95:64];
+            12'h038: rd_mux = dout[63:32];
+            12'h03C: rd_mux = dout[31:0];
+            12'h080: rd_mux = LAB_BUILD ? last_cycles : 32'h0;
             default: rd_mux = 32'h0;
         endcase
     end
 ```
 
-`rd_mux` is a **multiplexer**: a switch that connects one of many inputs to its output,
-chosen by the read address. Because the block is `always @(*)`, it is pure combinational logic
-and uses `=`, not `<=`.
+`rd_mux` is a **multiplexer**: a switch that connects one of many inputs to its output, chosen
+by the read address. Because the block is `always @(*)`, it is pure combinational logic and uses
+`=`, not `<=`.
 
-The `STATUS` word is assembled from right (bit 0) to left:
+The full register map:
 
-| Bits | Content |
-|---|---|
-| 0 | BUSY, computed directly from the state |
-| 1 | DONE |
-| 2 | ERR |
-| 3 | 0, reserved |
-| 7:4 | `hsm_state` |
-| 31:8 | 0 |
+| Offset | Name | Access | Description |
+|---|---|---|---|
+| `0x000` | ID | R | `0x48534D01` |
+| `0x004` | CMD | W | opcode in `[7:0]`, `[31:8]` must be 0; writing starts the command |
+| `0x008` | STATUS | R | see below |
+| `0x00C` | ERRCODE | R | error code of the last accepted command |
+| `0x010` | SLOT | R/W | `[2:0]` key slot |
+| `0x020`–`0x02C` | DIN0–DIN3 | W | 128-bit input; reads as 0 |
+| `0x030`–`0x03C` | DOUT0–DOUT3 | R | 128-bit output |
+| `0x040` | CTRL | W | `[0]` soft reset (also wipes DIN/DOUT), `[1]` zeroize |
+| `0x080` | LAB_CYCLES | R | cycles of the last command (lab build only) |
 
-What is **not** in this list is just as important as what is:
+The `STATUS` word, from right (bit 0) to left:
+
+| Bits | Name | Meaning |
+|---|---|---|
+| 0 | BUSY | an operation is running (computed from the state) |
+| 1 | DONE | the last accepted command has finished |
+| 2 | ERR | the last accepted command failed; see `ERRCODE` |
+| 3 | REJ | the last command write was rejected because the device was busy |
+| 7:4 | state | `hsm_state` |
+| 31:8 | | 0 |
+
+What is **not** readable is just as important as what is:
 
 - There is no address that returns `KEY0`, `slot_key`, `aes_key` or anything inside the core.
   The key has no path to the bus. This is the central security property of the design.
-- `CMD` (`0x04`) and `CTRL` (`0x40`) are write-only and read as zero through `default`.
+- `DIN` is write-only. Earlier, the input block could be read back after an operation, so a
+  ciphertext or plaintext stayed visible to anyone who could read the window. It is now
+  unreadable and is also wiped as soon as the operation completes.
+- `CMD` and `CTRL` are write-only and read as zero through `default`.
 - In the production build, `LAB_CYCLES` reads as zero, and the synthesis tool removes the
-  counter logic entirely because nothing uses it.
+  counter logic behind it because nothing uses it.
 
 ```verilog
     always @(posedge clk) begin
@@ -764,8 +864,7 @@ The read side needs no "have" flags, because a read has only one incoming channe
 - When the processor accepts the data (`rready`), lower `rvalid`.
 
 Capturing `rd_mux` into the `rdata` register, rather than wiring it directly, keeps `rdata`
-stable for as long as `rvalid` is high, as the protocol requires, even if the underlying
-register changes in the meantime.
+stable for as long as `rvalid` is high, as the protocol requires.
 
 ---
 
@@ -791,7 +890,7 @@ what make power analysis practical.
 In the production build the output is tied to zero. Because `generate` is resolved at build
 time, the connection does not exist on the chip. Debug and test signals that are forgotten in a
 shipped product are a well-known way into real devices; keeping them out of the production
-build by construction avoids that mistake.
+build by construction avoids that mistake. The testbench runs once per build to confirm it.
 
 `: g_lab` and `: g_prod` are block names. Verilog-2001 requires named blocks inside
 `generate`.
@@ -800,15 +899,21 @@ build by construction avoids that mistake.
 
 ## 4.13 Security properties and how the code enforces them
 
-| Property | Where it is enforced |
-|---|---|
-| The key is never readable over the bus | `rd_mux` has no key source |
-| Key copies do not linger | `aes_key` cleared on completion, zeroize and soft reset; the core clears `rk` itself |
-| Zeroize works at any time | first branch of the priority chain, accepted in every state |
-| Zeroize also clears the core | `aes_clear` pulse |
-| Software cannot undo zeroize | soft reset does not change `ST_ZEROIZED` or `key_valid`; only `!rst_n` restores them |
-| A completion is never lost | completion handled outside the `if / else if` chain |
-| Commands cannot overlap | `ERR_BUSY` while an operation runs |
-| Measurement helpers absent in production | `generate` on `LAB_BUILD`; `LAB_CYCLES` reads 0 |
+| Property | Where it is enforced | Test |
+|---|---|---|
+| The key is never readable over the bus | `rd_mux` has no key source | (by construction) |
+| Key copies do not linger | `aes_key` cleared on completion, zeroize, fault and soft reset; the core clears `rk` itself | T9, T12 |
+| Zeroize works at any time and also clears the core | priority 1, `aes_clear` | T8, T9 |
+| Software cannot undo zeroize | soft reset never changes `ST_ZEROIZED` or `key_valid`; only `!rst_n` restores them | T8, T11 |
+| Unspecified device states never behave like READY | `state_legal` → fault zeroize; commands only in `ST_READY` | T11 |
+| A stuck or faulted core cannot hang the device | `busy_stuck` watchdog, `aes_fault` | T12, T13, T14 |
+| A completion is never lost | completion handled outside the `if / else if` chain | T7 |
+| Commands cannot overlap, and a rejection does not corrupt the running operation's status | `REJ` instead of `set_error` while busy | T7 |
+| Each command has exactly one encoding | `wr_data[31:8]` must be 0; exact zeroize value | T15 |
+| Each register exists at exactly one address | full 12-bit decode | T16 |
+| A single bit flip cannot enable an empty key slot | `slot != 0` check in addition to `key_valid` | T17 |
+| Data does not stay readable after use | `DIN` write-only and wiped on completion; `DOUT` cleared by the next command or soft reset | T18 |
+| Synthesis keeps the protections | `(* fsm_encoding = "none" *)` on both state registers | check the synthesis log |
+| Measurement helpers absent in production | `generate` on `LAB_BUILD`; `LAB_CYCLES` reads 0 | T2, T3 (production run) |
 
-Each row is checked by a test in [5. The testbench](05-testbench.md).
+The tests are described in [5. Verification](05-testbench.md).

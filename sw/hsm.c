@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -26,27 +27,48 @@ static size_t uio_map_size(const char *dev)
     return (size_t)sz;
 }
 
+/* Two processes writing DIN/CMD at the same time would mix their requests. */
+static int take_lock(hsm_t *h)
+{
+    h->lock_fd = open(HSM_LOCK_FILE, O_RDWR | O_CREAT, 0666);
+    if (h->lock_fd < 0) { perror(HSM_LOCK_FILE); return HSM_E_IO; }
+    if (flock(h->lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        close(h->lock_fd); h->lock_fd = -1;
+        return HSM_E_IN_USE;
+    }
+    return 0;
+}
+
 static int map_regs(hsm_t *h, const char *path, size_t size, off_t offset)
 {
+    int rc = take_lock(h);
+    if (rc) return rc;
     h->fd = open(path, O_RDWR | O_SYNC);
-    if (h->fd < 0) { perror(path); return HSM_E_IO; }
+    if (h->fd < 0) { perror(path); hsm_close(h); return HSM_E_IO; }
     h->map_size = size;
     void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, h->fd, offset);
-    if (p == MAP_FAILED) { perror("mmap"); close(h->fd); h->fd = -1; return HSM_E_IO; }
+    if (p == MAP_FAILED) { perror("mmap"); hsm_close(h); return HSM_E_IO; }
     h->regs = (volatile uint32_t *)p;
     return 0;
 }
 
-int hsm_open(hsm_t *h, const char *uio_dev)
+static void handle_init(hsm_t *h)
 {
     memset(h, 0, sizeof *h);
+    h->fd = -1;
+    h->lock_fd = -1;
+}
+
+int hsm_open(hsm_t *h, const char *uio_dev)
+{
+    handle_init(h);
     return map_regs(h, uio_dev, uio_map_size(uio_dev), 0);   /* map0 is at offset 0 */
 }
 
 /* Fallback when no UIO driver is bound; needs root. */
 int hsm_open_mem(hsm_t *h, unsigned long phys)
 {
-    memset(h, 0, sizeof *h);
+    handle_init(h);
     return map_regs(h, "/dev/mem", 0x1000, (off_t)phys);
 }
 
@@ -54,8 +76,10 @@ void hsm_close(hsm_t *h)
 {
     if (h->regs) munmap((void *)h->regs, h->map_size);
     if (h->fd >= 0) close(h->fd);
+    if (h->lock_fd >= 0) close(h->lock_fd);    /* closing releases the lock */
     h->regs = NULL;
     h->fd = -1;
+    h->lock_fd = -1;
 }
 
 uint32_t hsm_status(hsm_t *h)     { return rd(h, HSM_REG_STATUS); }
@@ -84,6 +108,8 @@ static int run_cmd(hsm_t *h, uint8_t cmd)
     wr(h, HSM_REG_CMD, cmd);
     for (int i = 0; i < POLL_LIMIT; i++) {
         uint32_t st = rd(h, HSM_REG_STATUS);
+        if (st & HSM_ST_REJ)                     /* checked first: DONE may belong to another operation */
+            return HSM_ERR_BUSY;
         if (st & HSM_ST_DONE)
             return (st & HSM_ST_ERR) ? (int)(rd(h, HSM_REG_ERRCODE) & 0xFF) : HSM_ERR_NONE;
     }
@@ -106,6 +132,7 @@ static int crypt(hsm_t *h, uint8_t cmd, unsigned slot, const uint8_t in[16], uin
     put_block(h, in);
     int rc = run_cmd(h, cmd);
     if (rc == HSM_ERR_NONE) get_block(h, out);
+    if (rc != HSM_ERR_BUSY) hsm_soft_reset(h);  /* wipe DIN/DOUT once the result has been read */
     return rc;
 }
 
@@ -127,8 +154,10 @@ const char *hsm_strerror(int code)
     case HSM_ERR_SLOT_EMPTY: return "key slot empty";
     case HSM_ERR_ZEROIZED:   return "HSM zeroized; hardware reset required";
     case HSM_ERR_NOT_IMPL:   return "command not implemented yet";
+    case HSM_ERR_FAULT:      return "fault detected (illegal state or stuck core); HSM zeroized";
     case HSM_E_IO:           return "open/mmap failed";
     case HSM_E_TIMEOUT:      return "timeout waiting for DONE";
+    case HSM_E_IN_USE:       return "HSM already in use by another process";
     default:                 return "undefined error";
     }
 }

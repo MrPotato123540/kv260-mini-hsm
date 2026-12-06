@@ -1,7 +1,8 @@
 // Iterative AES-128 core: one round per clock cycle.
 // Encrypt: 10 cycles. Decrypt: 21 cycles (10 key expansion + 1 + 10 rounds).
 // Byte order follows FIPS-197: bits [127:120] are byte 0, s[r][c] = in[r + 4c].
-// This version is intentionally unprotected; it is the target for later
+// Illegal FSM states and round values abort the operation and pulse `fault`.
+// Otherwise the core is intentionally unprotected; it is the target for later
 // fault-injection and side-channel experiments.
 `timescale 1ns / 1ps
 
@@ -15,6 +16,7 @@ module aes_core (
     input  wire [127:0] din,       // sampled on start
     output reg          busy,
     output reg          done,      // one-cycle pulse, dout valid
+    output reg          fault,     // one-cycle pulse: illegal state detected, operation aborted
     output wire [127:0] dout
 );
 
@@ -156,7 +158,7 @@ module aes_core (
                S_DINIT = 3'd3,   // state = din ^ k10
                S_DEC   = 3'd4;   // decryption rounds 10..1
 
-    reg [2:0]   fsm;
+    (* fsm_encoding = "none" *) reg [2:0] fsm;   // keep our encoding so the illegal-state checks survive synthesis
     reg [3:0]   round;
     reg [127:0] state;
     reg [127:0] rk;      // current round key
@@ -169,11 +171,24 @@ module aes_core (
     wire [127:0] dec_pk = prev_key(rk, round);
     wire [127:0] dec_t  = inv_sub_bytes(inv_shift_rows(state)) ^ dec_pk;
 
+    // Outside S_IDLE the round counter must be 1..10; 0 and 11..15 are never produced.
+    wire round_bad = (fsm != S_IDLE) && ((round == 4'd0) || (round > 4'd10));
+
     always @(posedge clk) begin
-        done <= 1'b0;
+        done  <= 1'b0;
+        fault <= 1'b0;
         if (!rst_n || clear) begin
             fsm   <= S_IDLE;
             busy  <= 1'b0;
+            round <= 4'd0;
+            state <= 128'h0;
+            rk    <= 128'h0;
+            din_q <= 128'h0;
+        end else if (round_bad || fsm > S_DEC) begin
+            // Unspecified state: wipe everything, release nothing, report it.
+            fsm   <= S_IDLE;
+            busy  <= 1'b0;
+            fault <= 1'b1;
             round <= 4'd0;
             state <= 128'h0;
             rk    <= 128'h0;
@@ -233,7 +248,7 @@ module aes_core (
                     round <= round - 4'd1;
             end
 
-            default: fsm <= S_IDLE;
+            default: fsm <= S_IDLE;   // unreachable: illegal values are handled above
             endcase
         end
     end

@@ -30,6 +30,18 @@ static void hex(const char *label, const uint8_t *b)
     printf("\n");
 }
 
+/* Raw command write, for inputs the library never produces */
+static int raw_cmd(hsm_t *h, uint32_t value)
+{
+    h->regs[HSM_REG_CMD / 4] = value;
+    for (int i = 0; i < 1000000; i++) {
+        uint32_t st = hsm_status(h);
+        if (st & HSM_ST_DONE)
+            return (st & HSM_ST_ERR) ? (int)(h->regs[HSM_REG_ERRCODE / 4] & 0xFF) : HSM_ERR_NONE;
+    }
+    return HSM_E_TIMEOUT;
+}
+
 static double now_s(void)
 {
     struct timespec t;
@@ -57,7 +69,8 @@ int main(int argc, char **argv)
     }
 
     hsm_t h;
-    if (phys ? hsm_open_mem(&h, phys) : hsm_open(&h, dev)) return 1;
+    int rc = phys ? hsm_open_mem(&h, phys) : hsm_open(&h, dev);
+    if (rc) { fprintf(stderr, "open failed: %s\n", hsm_strerror(rc)); return 1; }
 
     /* FIPS-197 Appendix C.1 (key fixed in hardware: 000102..0f) */
     static const uint8_t PT[16] = {0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,
@@ -65,7 +78,6 @@ int main(int argc, char **argv)
     static const uint8_t CT[16] = {0x69,0xc4,0xe0,0xd8,0x6a,0x7b,0x04,0x30,
                                    0xd8,0xcd,0xb7,0x80,0x70,0xb4,0xc5,0x5a};
     uint8_t out[16], back[16];
-    int rc;
 
     printf("T1 ID register\n");
     uint32_t id = h.regs[HSM_REG_ID / 4];
@@ -118,8 +130,25 @@ int main(int argc, char **argv)
     rc = hsm_encrypt(&h, 3, PT, out);
     check(rc == HSM_ERR_SLOT_EMPTY, "empty slot -> ERR_SLOT_EMPTY");
 
+    printf("T7 opcode upper bits must be zero\n");
+    rc = raw_cmd(&h, 0x00000102);
+    check(rc == HSM_ERR_UNKNOWN, "CMD = 0x00000102 -> ERR_UNKNOWN, not ENCRYPT");
+
+    printf("T8 data hygiene\n");
+    rc = hsm_encrypt(&h, 0, PT, out);
+    int wiped = 1;
+    for (int i = 0; i < 4; i++)
+        if (h.regs[HSM_REG_DOUT0 / 4 + i] != 0 || h.regs[HSM_REG_DIN0 / 4 + i] != 0) wiped = 0;
+    check(rc == 0 && wiped, "after an operation DIN reads 0 and DOUT has been wiped");
+
+    printf("T9 one process at a time\n");
+    hsm_t h2;
+    rc = phys ? hsm_open_mem(&h2, phys) : hsm_open(&h2, dev);
+    check(rc == HSM_E_IN_USE, "second open is refused while the HSM is open");
+    if (rc == 0) hsm_close(&h2);
+
     if (do_zeroize) {
-        printf("T8 ZEROIZE (destructive)\n");
+        printf("T10 ZEROIZE (destructive)\n");
         rc = hsm_zeroize(&h);
         check(rc == 0 && HSM_ST_STATE(hsm_status(&h)) == HSM_S_ZEROIZED, "state = ZEROIZED");
         rc = hsm_encrypt(&h, 0, PT, out);

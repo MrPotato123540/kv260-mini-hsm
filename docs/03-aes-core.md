@@ -124,14 +124,16 @@ eleven keys.
 // Iterative AES-128 core: one round per clock cycle.
 // Encrypt: 10 cycles. Decrypt: 21 cycles (10 key expansion + 1 + 10 rounds).
 // Byte order follows FIPS-197: bits [127:120] are byte 0, s[r][c] = in[r + 4c].
-// This version is intentionally unprotected; it is the target for later
+// Illegal FSM states and round values abort the operation and pulse `fault`.
+// Otherwise the core is intentionally unprotected; it is the target for later
 // fault-injection and side-channel experiments.
 `timescale 1ns / 1ps
 ```
 
 - The comment summarises the timing, the byte order (explained in
-  [section 1.2](01-aes-math.md#12-the-state-and-the-byte-order)) and the fact that this core
-  is deliberately left without countermeasures.
+  [section 1.2](01-aes-math.md#12-the-state-and-the-byte-order)), the one protection the core
+  has (it refuses to continue from a state that should never occur), and the fact that it is
+  otherwise deliberately left without countermeasures.
 - `` `timescale 1ns / 1ps `` only matters in simulation. The first value is the time unit
   (`#5` means 5 ns), the second the precision. Synthesis ignores it.
 
@@ -146,6 +148,7 @@ module aes_core (
     input  wire [127:0] din,       // sampled on start
     output reg          busy,
     output reg          done,      // one-cycle pulse, dout valid
+    output reg          fault,     // one-cycle pulse: illegal state detected, operation aborted
     output wire [127:0] dout
 );
 ```
@@ -161,9 +164,10 @@ module aes_core (
 | `din` | 128 | in | The input block. Read only at `start`. |
 | `busy` | 1 | out | 1 while an operation is running. |
 | `done` | 1 | out | 1 for exactly one cycle when the result is ready. |
+| `fault` | 1 | out | 1 for exactly one cycle when the core found itself in a state that should be impossible and aborted (section 3.9). |
 | `dout` | 128 | out | The result, valid when `done` is 1 (and afterwards until the next operation). |
 
-`busy` and `done` are `output reg` because they are assigned inside the clocked block. `dout`
+`busy`, `done` and `fault` are `output reg` because they are assigned inside the clocked block. `dout`
 is `output wire` because it is simply connected to the `state` register with `assign`.
 
 "Sampled on start" means the core copies these inputs into its own registers in the cycle
@@ -479,7 +483,7 @@ $k_{i-1}$ undoes the step that used $\mathrm{Rcon}_i$.
 Names for the five states of the state machine. Five values fit in 3 bits (0 to 7).
 
 ```verilog
-    reg [2:0]   fsm;
+    (* fsm_encoding = "none" *) reg [2:0] fsm;   // keep our encoding so the illegal-state checks survive synthesis
     reg [3:0]   round;
     reg [127:0] state;
     reg [127:0] rk;      // current round key
@@ -498,6 +502,15 @@ These are the core's main flip-flops, 391 bits in total (plus the two output fla
 
 `din_q` is needed because decryption spends 10 cycles expanding the key before it can use the
 ciphertext, and the caller is allowed to change `din` after `start`.
+
+**`(* fsm_encoding = "none" *)`** is a *synthesis attribute*: an instruction to Vivado written
+inside `(* ... *)`. Simulators ignore it. Without it, Vivado recognises `fsm` as a state machine
+and may re-encode it, for example as one-hot (one flip-flop per state). It may also treat the
+unused codes 5, 6 and 7 as **don't-care** conditions, because no assignment in the code ever
+produces them, and remove the logic that handles them. That is exactly the optimization the
+course's first week describes, and here it would silently delete our protection. The attribute
+tells Vivado to keep the encoding as written, so the checks in section 3.9 survive synthesis.
+After synthesis, the log should show that `fsm` was not extracted as a state machine.
 
 ```verilog
     assign dout = state;
@@ -529,7 +542,17 @@ whether to apply it. The same applies to InvMixColumns and `dec_t`. Note also th
 key is XOR-ed into `dec_t` *before* InvMixColumns, as the decryption equations require
 ([section 1.16](01-aes-math.md#116-putting-it-together-encryption-and-decryption)).
 
-All four wires are computed in every cycle, even when unused. The state machine only chooses
+```verilog
+    // Outside S_IDLE the round counter must be 1..10; 0 and 11..15 are never produced.
+    wire round_bad = (fsm != S_IDLE) && ((round == 4'd0) || (round > 4'd10));
+```
+
+`round` is 4 bits wide and can hold 0 to 15, but the state machine only ever writes 1 to 10
+while an operation is running. The values 0 and 11 to 15 are *unspecified states* of the
+counter. If one of them appears, something has gone wrong (a bit flip, a glitch on the clock),
+and `round_bad` reports it. In `S_IDLE` the counter is not used, so it is not checked there.
+
+All four round wires are computed in every cycle, even when unused. The state machine only chooses
 which results to store. This is typical hardware design: computing something you do not need
 costs nothing extra in time, because it happens in parallel.
 
@@ -539,14 +562,15 @@ costs nothing extra in time, because it happens in parallel.
 
 ```verilog
     always @(posedge clk) begin
-        done <= 1'b0;
+        done  <= 1'b0;
+        fault <= 1'b0;
 ```
 
 Everything inside this block happens at the rising edge of the clock.
 
-`done <= 1'b0;` is a default. Because the last assignment wins, `done` is 0 on every edge
-*unless* a later line in the same edge sets it to 1. This is how a clean one-cycle pulse is
-produced without any extra logic to turn it off again.
+`done <= 1'b0;` and `fault <= 1'b0;` are defaults. Because the last assignment wins, each is 0
+on every edge *unless* a later line in the same edge sets it to 1. This is how a clean
+one-cycle pulse is produced without any extra logic to turn it off again.
 
 ```verilog
         if (!rst_n || clear) begin
@@ -563,6 +587,32 @@ If reset is active (`rst_n` is 0, so `!rst_n` is 1) **or** zeroize is requested,
 register returns to its initial value on this edge. Clearing `state`, `rk` and `din_q` matters
 for security: these three registers can contain the key, round keys or data, and after a
 zeroize none of it may remain.
+
+```verilog
+        end else if (round_bad || fsm > S_DEC) begin
+            // Unspecified state: wipe everything, release nothing, report it.
+            fsm   <= S_IDLE;
+            busy  <= 1'b0;
+            fault <= 1'b1;
+            round <= 4'd0;
+            state <= 128'h0;
+            rk    <= 128'h0;
+            din_q <= 128'h0;
+        end else begin
+```
+
+The second branch handles every state the specification never defines: a round counter
+outside 1 to 10, or an `fsm` value above `S_DEC` (5, 6 or 7). The course's first week shows
+what happens when such states are left to chance: the circuit still has to go *somewhere*, and
+where it goes can become a backdoor. Here the answer is fixed and safe:
+
+- all internal data is wiped, exactly as for `clear`;
+- `busy` is lowered and `done` is **not** raised, so no result is released;
+- `fault` is raised for one cycle, so `hsm_top` learns about it immediately and zeroizes the
+  whole device (see [4.10](04-hsm-top.md#410-the-command-state-machine)).
+
+An earlier version only sent an illegal `fsm` back to `S_IDLE` and left `busy` high with no
+`done`, which made `hsm_top` wait forever.
 
 ```verilog
             case (fsm)
@@ -671,7 +721,7 @@ One decryption round per cycle, counting down.
 - At round 1 the operation ends exactly like encryption, including erasing `rk`.
 
 ```verilog
-            default: fsm <= S_IDLE;
+            default: fsm <= S_IDLE;   // unreachable: illegal values are handled above
             endcase
         end
     end
@@ -679,9 +729,9 @@ One decryption round per cycle, counting down.
 endmodule
 ```
 
-`fsm` is 3 bits and could, in principle, hold the unused values 5, 6 or 7, for example after a
-radiation-induced bit flip or a deliberate fault attack. The `default` branch sends any such
-value back to `S_IDLE`, so the core can never get stuck in an undefined state.
+Illegal `fsm` values never reach the `case`, because the branch above catches them first. The
+`default` is still written so that the `case` is complete; a `case` without a `default` is a
+common source of unintended latches and of "don't care" freedom for the synthesis tool.
 
 ---
 
@@ -728,16 +778,20 @@ The core already does a few things right:
   operation.
 - `rk` is erased at the end of every operation, and `din_q` as soon as it has been used.
 - `clear` wipes every internal register in one cycle.
-- Undefined states fall back to `S_IDLE`.
+- Unspecified states (`fsm` 5–7, `round` 0 or 11–15 during an operation) wipe the core,
+  release nothing and raise `fault`. The synthesis attribute keeps this logic in the
+  bitstream.
 
 And it is deliberately weak in others, because later weeks need a target:
 
 - **Data-dependent power.** In every round the `state` register is overwritten. The power
   drawn depends on how many bits change, which depends on the data and the key. This is what
   correlation power analysis exploits (week 4).
-- **No fault detection.** A glitch on the clock can make one round compute a wrong value, and
-  the faulty ciphertext is released anyway. Differential fault analysis uses such ciphertexts
-  to recover the key (week 3).
+- **No fault detection for legal-looking faults.** A glitch can make a round compute a wrong
+  value, or make the round counter jump from one *legal* value to another (for example from 2
+  to 9). Such faults are not illegal states, so they are not detected, and a wrong or
+  reduced-round ciphertext is released. Differential fault analysis uses such ciphertexts to
+  recover the key (week 3).
 
 Both weaknesses will be demonstrated and then fixed, with the cost of each fix measured
 against the baseline numbers of this version.
